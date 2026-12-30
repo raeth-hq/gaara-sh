@@ -1,4 +1,3 @@
-// Shared with cli/push.mjs. Freeze and inspect the exact bytes that will leave this computer.
 export async function pushFolder(files, folder, { path = ".", dryRun = false, includeSecrets = false, force = false } = {}, report, error) {
   const fs = await import("node:fs");
   const { join, resolve, relative, sep, isAbsolute, dirname } = await import("node:path");

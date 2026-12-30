@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as _ended
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path, PurePosixPath
@@ -75,8 +75,11 @@ PART = 4 * MIB
 SAVE = 60  # Seconds between two rounds that bring new logs here while a command runs.
 SAVE_ROUND, SAVE_FILE, SAVE_TRIAL = 16 * MIB, 50 * MIB, 500 * MIB  # The most in one round, for one file and in one trial.
 SAVE_FILES = 2000
-SAVE_CALLS = 50000  # The service allows 100,000 calls for each VM. The rounds end long before that.
-IDLE = 3  # Seconds without a request after which a connection is not used again. The service ends it after 5.
+SAVE_CALLS = 50000  # Far below the limit of the service.
+TOGETHER = 4  # Parts of one copy into the VM at the same time. With 1 they go one after the other, as those out of it do.
+AT_MOST = 12  # Parts of all copies together, for this harbor process. A second one has its own 12.
+AT_ONCE = 15  # Seconds. A refusal within this time says that the service takes one part of a copy at a time.
+IDLE = 3  # Seconds without a request after which a connection is not used again.
 
 _GUEST = (Path(__file__).parent / "_harbor_guest.py").read_text()
 _BASE = "/workspace/.harbor"
@@ -249,6 +252,9 @@ class GaaraOptions(DockerOptions):
         return self
 
 
+_ONE_BY_ONE = threading.Event()  # The service refuses parts at the same time, so this run sends no more of them.
+
+
 class _Answer(http.client.HTTPResponse):
     whole = None  # Whether it was read to its end. Only then the next request can use the same connection.
 
@@ -262,19 +268,22 @@ class _Line:
     """One connection for all requests of a copy.
 
     The client opens a new one for each request. For a large copy that is several round trips for every part, and each
-    new connection starts slowly. The service takes one file request at a time for a VM, so parts at once do not help.
+    new connection starts slowly. The VM takes one part after the other. But parts at the same time, each on a line of its
+    own, share the time on the way between this computer and the service.
     """
+
+    sent = 0  # When the last request had left this computer.
+    once = False  # The client repeats a refused request for up to a minute. With this it does not, so that we hear of it.
 
     def __init__(self, box):
         self.path, self.client, self.open = box._path, copy.copy(box._client), None
         self.kind, self.client._connection = self._kept(self.client._connection), self._connect
         self.files = type(box.files)(self.invoke, None)
 
-    def invoke(self, method, suffix, *args, **kwargs):
-        return self.client._request(method, self.path + suffix, *args, **kwargs)
+    def invoke(self, method, suffix, *args, replay=True, **kwargs):
+        return self.client._request(method, self.path + suffix, *args, replay=replay and not self.once, **kwargs)
 
-    @staticmethod
-    def _kept(kind):
+    def _kept(line, kind):
         class Kept(kind):
             response_class = _Answer
             answer = since = None
@@ -282,6 +291,7 @@ class _Line:
             def request(self, *args, **kwargs):
                 self.answer = None
                 super().request(*args, **kwargs)
+                line.sent = time.monotonic()
 
             def getresponse(self):
                 self.answer = super().getresponse()
@@ -307,6 +317,115 @@ class _Line:
         if self.open is not None:
             self.open.answer = None
             self.open.close()
+
+
+class _Shared:
+    """The parts that all copies of this process have under way.
+
+    The service takes a limited number of parts of one account at the same time. So each copy always has its one part, and
+    more only while there are fewer than AT_MOST. Nobody waits here for a part to become free, so copies cannot wait for
+    each other. Copies that begin later still get their one, so for one row it can be a few more.
+    """
+
+    def __init__(self):
+        self.lock, self.taken = threading.Lock(), 0
+
+    @property
+    def free(self):
+        return max(0, AT_MOST - self.taken)
+
+    def add(self, count):
+        with self.lock:
+            self.taken += count
+
+    def take(self, wanted):
+        with self.lock:
+            got = min(wanted, self.free)
+            self.taken += got
+            return got
+
+
+_SHARED = _Shared()
+
+
+class _Lines:
+    """The requests for the parts of one copy: into the VM several at the same time, out of it one after the other.
+
+    A part that failed is sent again alone. After a refusal this copy goes on one by one. If the service refuses the parts
+    at once because it takes only one request for a VM at a time, all copies of this run do. If a command came in between, it
+    may have kept the VM busy. Then the next copy tries again.
+    """
+
+    def __init__(self, machine):
+        self.machine, self.lines, self.threads = machine, [_Line(machine.box)], None
+        self.alone = machine.brief  # The rounds that save logs take their time.
+        _SHARED.add(1)  # The one that this copy always has, until close().
+
+    @property
+    def one(self):
+        return self.lines[0]
+
+    @property
+    def width(self):
+        return 1 if self.alone or _ONE_BY_ONE.is_set() else min(TOGETHER, 1 + _SHARED.free)
+
+    def run(self, acts):
+        """The results in the order of the acts. If other copies have taken the free parts, they go in several rows."""
+        found = []
+        while len(found) < len(acts):
+            more = _SHARED.take(min(len(acts) - len(found), self.width) - 1)
+            jobs = []
+            try:
+                found += self._row(acts[len(found):len(found) + 1 + more], jobs)
+            finally:
+                _ended(jobs)  # After an error the others are still under way.
+                _SHARED.add(-more)
+        return found
+
+    def _row(self, acts, jobs):
+        """Each act gets a line of its own."""
+        if len(acts) == 1:
+            return [self.machine.retry(lambda _: self.machine.file(acts[0], self.one), part=True)]
+        while len(self.lines) < len(acts):
+            self.lines.append(_Line(self.machine.box))
+        if self.threads is None:
+            self.threads = ThreadPoolExecutor(TOGETHER)
+            with self.machine.counting:
+                self.machine.rows += 1
+        for act, line in zip(acts, self.lines):
+            jobs.append(self.threads.submit(self._part, act, line))
+        return [job.result() for job in jobs]
+
+    def _part(self, act, line):
+        others = self.machine.calls[0]
+
+        def go(attempt):
+            if attempt:
+                return self.machine.file(act, line)
+            try:
+                with self.machine.beside():
+                    line.once = True
+                    return act(line)
+            except GaaraError as error:
+                self.alone = self.alone or error.code != "server_unreachable"  # A connection can end at any time.
+                if error.code == "sandbox_busy" and time.monotonic() - line.sent < AT_ONCE and others == self.machine.calls[0]:
+                    _ONE_BY_ONE.set()
+                    _once("parts", self.machine.logger.debug, "The service takes one part of a copy at a time.")
+                raise
+            finally:
+                line.once = False
+        return self.machine.retry(go, part=True)
+
+    def close(self):
+        try:
+            if self.threads:
+                self.threads.shutdown()
+                with self.machine.counting:
+                    self.machine.rows -= 1
+            for line in self.lines:
+                line.close()
+        finally:
+            _SHARED.add(-1)
 
 
 class _NoVM(RuntimeError):
@@ -353,6 +472,9 @@ class _Machine:
         self.closing = threading.Event()
         self.lock = threading.Lock()
         self.door, self.turn = threading.Lock(), threading.Lock()
+        self.counting, self.held, self.room = threading.Lock(), False, threading.BoundedSemaphore(TOGETHER)
+        self.parts, self.through = 0, 0  # Parts under way together, and when the last one got through.
+        self.rows, self.first = 0, {}  # Copies that send several at once, and calls that go before their next parts: until when.
         self.received = []
 
     # Life
@@ -599,14 +721,33 @@ class _Machine:
         """The service refuses a file or a renewal while another one for this VM is under way. Whoever waits here is next.
 
         So the parts of a long copy let the renewal through. A call that hangs on a lost line does not hold up the others.
+        Where parts go together the service has a row of its own, so nothing waits here until all of them have arrived.
         """
         with self.door:
-            mine = self.turn.acquire(timeout=5)
+            mine = self.turn.acquire(timeout=0 if self.parts and not _ONE_BY_ONE.is_set() else 5)
         try:
             yield
         finally:
             if mine:
                 self.turn.release()
+
+    @contextlib.contextmanager
+    def beside(self):
+        """For a part that goes together with others. A command that was refused goes first."""
+        while max(list(self.first.values()), default=0) > time.monotonic() and not self.closing.wait(0.05):
+            pass
+        with self.room:
+            with self.door, self.counting:
+                if not self.parts:
+                    self.held = self.turn.acquire(timeout=5)
+                self.parts += 1
+            try:
+                yield
+            finally:
+                with self.counting:
+                    self.parts -= 1
+                    if not self.parts and self.held:
+                        self.turn.release()
 
     def delete(self, wait=300):
         """Delete the VM, also when the answer to its creation was lost. Then it can appear only after the first look."""
@@ -644,14 +785,17 @@ class _Machine:
         _OPEN.discard(self)
 
     # Calls
-    def retry(self, act):
-        """Repeat a call that is safe to repeat. The work in the VM goes on meanwhile."""
+    def retry(self, act, part=False):
+        """Repeat a call that is safe to repeat. The work in the VM goes on meanwhile. A part waits while others get through."""
         until, attempt, away, began = time.monotonic() + self.patience, 0, None, time.time()
         while True:
             if self.closing.is_set():
                 raise _Stopped("The trial was stopped.")
             try:
                 result = act(attempt)
+                self.first.pop(act, None)
+                if part:
+                    self.through = time.monotonic()
                 if away and time.monotonic() - away > 60:
                     self.logger.warning(f"The Gaara VM {self.name} answers again.")
                     _SAID.discard(("away", self.name))
@@ -665,7 +809,7 @@ class _Machine:
                     if error.code not in _ASKED:
                         self.lost = text = f"{text} {self.reason(began)}"
                     raise RuntimeError(text) from None
-                if now >= until:
+                if now >= until and not (part and now < self.through + self.patience):
                     self.lost = (f"No connection to the Gaara VM {self.name} for {self.patience // 60} minutes. "
                                  f"{error.message} {self.reason(began)}")
                     raise RuntimeError(self.lost) from None
@@ -675,7 +819,11 @@ class _Machine:
                     _once(("away", self.name), self.logger.warning,
                           f"No good answer from the Gaara VM {self.name} for a minute. {error.message} The work there "
                           f"goes on. Trying again for up to {self.patience // 60} minutes.")
-                self.closing.wait(max(min(30, 0.25 * 2 ** min(attempt, 8)), error.retry_after or 0))
+                pause = max(min(30, 0.25 * 2 ** min(attempt, 8)), error.retry_after or 0)
+                if self.rows and not part and error.code == "sandbox_busy":
+                    pause = max(0.3, error.retry_after or 0)
+                    self.first[act] = now + pause + 1
+                self.closing.wait(pause)
 
     def reason(self, since):
         """Why the VM is lost, as far as the service or this computer knows, and what was saved before."""
@@ -702,7 +850,8 @@ class _Machine:
 
         def act(attempt):
             self.calls[0] += 1
-            reply = _call(line.invoke if line else self.box._invoke, "POST", "/exec", body, poll=self.brief)
+            reply = _call(line.invoke if line else self.box._invoke, "POST", "/exec", body,
+                          poll=self.brief or self.rows > 0)  # The client repeats a refused call itself, and nobody hears of it.
             if reply.get("exit_code") != 0:
                 # Only errors of the system are safe to show. Others could repeat what the helper was given.
                 last = (reply.get("stderr") or "").strip().rpartition("\n")[2]
@@ -754,26 +903,36 @@ class _Machine:
             target.write(data)
             whole.update(data)
             offset = len(data)
-        line = _Line(self.box)
+        lines = _Lines(self)
+        lines.alone = True
         try:
-            offset = self._parts(name, line, reply, offset, target, whole)
+            offset = self._parts(name, lines, reply, offset, target, whole)
         finally:
-            line.close()
+            lines.close()
         self.copied(offset, "out of", began)
 
-    def _parts(self, name, line, reply, offset, target, whole):
+    def _parts(self, name, lines, reply, offset, target, whole):
+        def get(number):
+            path = "/files/raw?path=" + _path(f"{_BASE}/{name}/o.{number}")
+            return lambda line: line.invoke("GET", path, binary=True, replay=not self.brief)
+
         while not (reply["exit"] and offset == reply["size"]):
-            while reply["size"] - offset >= PART or (reply["exit"] and offset < reply["size"]):
-                path = "/files/raw?path=" + _path(f"{_BASE}/{name}/o.{offset // PART}")
-                data = self.retry(lambda _: self.file(line.invoke, "GET", path, binary=True, replay=not self.brief))
-                if len(data) != min(PART, reply["size"] - offset):
-                    raise RuntimeError("A copy out of the VM was cut short.")
-                target.write(data)
-                whole.update(data)
-                offset += len(data)
-                if offset % (4 * PART) == 0:
+            while True:
+                first, size = offset // PART, reply["size"]
+                there = -(-size // PART) if reply["exit"] else size // PART
+                # The VM hears after every fourth part what it can delete.
+                last = min(there, first + lines.width, (first // 4 + 1) * 4)
+                if last <= first or offset == size:
                     break
-            reply = self.call({"id": name, "offset": offset, "wait": 0 if reply["exit"] else 20}, line)
+                for data in lines.run([get(number) for number in range(first, last)]):
+                    if len(data) != min(PART, size - offset):
+                        raise RuntimeError("A copy out of the VM was cut short.")
+                    target.write(data)
+                    whole.update(data)
+                    offset += len(data)
+                if last % 4 == 0:
+                    break
+            reply = self.call({"id": name, "offset": offset, "wait": 0 if reply["exit"] else 20}, lines.one)
         self.received.append(name)
         if reply["exit"].get("error"):
             raise RuntimeError(reply["exit"]["error"])
@@ -807,11 +966,11 @@ class _Pipe:
     def __init__(self, machine, spec):
         self.machine, self.spec = machine, spec
         self.data, self.count, self.name = bytearray(), 0, None
-        self.line, self.whole = None, hashlib.sha256()
+        self.lines, self.batch, self.whole = None, [], hashlib.sha256()
 
     def close(self):
-        if self.line:
-            self.line.close()
+        if self.lines:
+            self.lines.close()
 
     def write(self, data):
         self.data += data
@@ -825,13 +984,23 @@ class _Pipe:
         if self.name is None:
             self.name = uuid.uuid4().hex
             machine.call({"id": self.name, "spec": {**self.spec, "input": True}})
-            self.line = _Line(machine.box)
-        path, count = f"{_BASE}/{self.name}/i.{self.count}", self.count + 1
-        machine.retry(lambda _: machine.file(self.line.files.write, path, data))
-        self.whole.update(data)
-        self.count = count
-        while count % 4 == 0:  # At most 12 parts wait in the VM, however slow the reader is.
-            reply = machine.call({"id": self.name, "ready": {"count": count}, "taken": count - 8, "wait": 20}, self.line)
+            self.lines = _Lines(machine)
+        self.batch.append(data)
+        if len(self.batch) >= self.lines.width or (self.count + len(self.batch)) % 4 == 0:
+            self.flush()
+
+    def flush(self):
+        machine, batch, self.batch = self.machine, self.batch, []
+
+        def put(number, data):
+            return lambda line: line.files.write(f"{_BASE}/{self.name}/i.{number}", data)
+        if batch:
+            self.lines.run([put(number, data) for number, data in enumerate(batch, self.count)])
+        for data in batch:
+            self.whole.update(data)
+        self.count = count = self.count + len(batch)
+        while batch and count % 4 == 0:  # At most 12 parts wait in the VM, however slow the reader is.
+            reply = machine.call({"id": self.name, "ready": {"count": count}, "taken": count - 8, "wait": 20}, self.lines.one)
             self.check(reply)
             if reply["taken"] >= count - 8:
                 break
@@ -849,6 +1018,7 @@ class _Pipe:
         else:
             if data:
                 self.part(data)
+            self.flush()
             reply = machine.call({"id": self.name, "ready": {"count": self.count, "end": True}, "wait": 20,
                                   "room": 65536, "enough": 2**60})
         while not reply["exit"]:
@@ -859,7 +1029,7 @@ class _Pipe:
             text = base64.b64decode(reply["data"]).decode(errors="replace").strip()
             raise RuntimeError(end.get("error") or text or f"exit code {end['code']}")
         # Without a sum the reader had enough before the end, as tar has when only zeros follow.
-        if self.line and end.get("sum", self.whole.hexdigest()) != self.whole.hexdigest():
+        if self.lines and end.get("sum", self.whole.hexdigest()) != self.whole.hexdigest():
             raise RuntimeError(f"A copy into the Gaara VM {machine.name} is not the same as on this computer.")
 
 
@@ -915,7 +1085,7 @@ class _Saver:
                 or shutil.disk_usage(self.root).free < 1024 * MIB):
             return
 
-        def once(act):
+        def once(act, part=False):
             if self.turn != turn or machine.copying or machine.closing.is_set() or machine.door.locked():
                 raise _Stopped("Something else goes first.")
             return act(0)
@@ -1158,8 +1328,7 @@ class Gaara(DockerEnvironment):
     options_model = GaaraOptions
     options: GaaraOptions
 
-    # The one switch for the VM's kernel. This one has no bridge and no packet filter, so a task gets one container on
-    # the VM's own network or on none. With both, Harbor's own networks and Compose files work.
+    # This VM gives a task one container on the VM's own network or on none.
     _networks = False
 
     # Before a VM starts

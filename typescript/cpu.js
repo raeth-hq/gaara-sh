@@ -76,6 +76,11 @@ register("file_not_found", GaaraFileNotFoundError, 404, "The file was not found.
 register("input_closed", GaaraCommandAlreadyCompletedError, 410, "The command input is closed.");
 register("output_expired", GaaraGoneError, 410, "The command output has expired.");
 register("name_in_use", GaaraConflictError, 409, "The requested name is already in use.");
+// Not a conflict. A caller may repeat after one of those, and these commands may have run.
+register("output_lost", GaaraSandboxError, 409, "The command ran, but its output couldn't be delivered. " +
+  "It may be too large or not plain text. Write it to a file and download the file.");
+register("outcome_unknown", GaaraSandboxError, 409, "The command may have run, but its result is unknown. " +
+  "Check the sandbox before you run it again.");
 
 
 function fail(feature) {
@@ -89,9 +94,13 @@ function translated(e, sensitive = false) {
   if (!(e instanceof GaaraError)) return new GaaraSandboxError("Could not complete the sandbox operation.");
   const { ErrorClass = GaaraSandboxError, status, safe } = errors.get(e.code) ?? {};
   const old = "This VM was made before variables were available. Create a new VM to use them.";
-  const message = sensitive && e.message !== old ? safe ?? "Gaara refused the command or environment." : e.message;
+  // Don't repeat what the server said, and don't claim that a command never ran.
+  const words = e.command_id && !["output_lost", "command_not_found", "output_expired"].includes(e.code)
+    ? errors.get("outcome_unknown").safe : safe ?? "Gaara refused the command or environment.";
+  const message = sensitive && e.message !== old ? words : e.message;
   const error = new ErrorClass(message, status, e.code);
   error.sandbox_id = e.sandbox_id;
+  error.command_id = e.command_id;
   error.retry_after = e.retry_after;
   if (e.sandbox_id && !message.includes(e.sandbox_id)) {
     error.message += e.message.includes("The new sandbox was deleted.")

@@ -118,7 +118,8 @@ export class Input {
       try {
         result = await this.#exec(args, Math.min(until, now + 10000), requestId);
       } catch (error) {
-        if (error.retryable === false || !retryable.has(error.code)) throw new GaaraError(error.code, "Could not send command input.");
+        if (error.retryable === false || !retryable.has(error.code)) throw new GaaraError(error.code,
+          error.command_id ? "Could not confirm the command input. It may have arrived." : "Could not send command input.");
         await timers.setTimeout(100);
         continue;
       }

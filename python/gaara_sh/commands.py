@@ -4,22 +4,18 @@ from __future__ import annotations
 
 import base64
 import binascii
-import re
 import time
 import uuid
 from functools import partial
 from typing import Any, Iterator, Optional, Union
 
-from .client import GaaraError, _encode, _invalid, _unexpected
+from .client import GaaraError, _encode, _invalid, _unexpected, _valid_id
 from . import _create_options, _input
 
 _COLLECTION = "/commands"
 _REASONS = ("exited", "time_limit", "stopped", "vm_deleted", "vm_paused_no_credit")
+_CUT = "The command was cut off, and its result is unknown. Check the sandbox before you run it again."
 _Command = Union[str, list[str], tuple[str, ...]]
-
-
-def _valid_id(identifier):
-    return isinstance(identifier, str) and re.fullmatch(r"[\w-][\w.-]{0,255}", identifier, re.ASCII)
 
 
 def _read_path(identifier, out, err, wait):
@@ -55,16 +51,25 @@ def _retryable(error, method):
             or (method == "GET" and error.code == "server_error"))
 
 
+def _named(error, identifier):
+    if error.command_id is None:
+        error.command_id = identifier
+    return error
+
+
 def _call(invoke, method, path, body=None, *, poll=False):
     # Retry uncertain starts with the original ID and a snapshot of argv.
     stopping = path.endswith("/stop")
     until = time.monotonic() + 120 if stopping else None
+    identifier = body["command_id"] if body else path.split("/")[2].split("?")[0]
     attempt = 0
     while True:
         try:
             deadline = min(until, time.monotonic() + 60) if stopping else None
             return invoke(method, path, body, command=True, deadline=deadline, replay=not poll)
         except GaaraError as error:
+            if error.code in ("output_lost", "outcome_unknown"):
+                raise _named(error, identifier)
             if body and body.get("root") and error.code in ("invalid_request", "not_supported"):
                 raise GaaraError(error.code, "The server refused this command with root access.") from None
             if path == "/exec" or not _retryable(error, method):
@@ -84,9 +89,8 @@ def _call(invoke, method, path, body=None, *, poll=False):
                 attempt += 1
                 if not stopping or time.monotonic() < until:
                     continue
-            identifier = body["command_id"] if body else path.split("/")[2].split("?")[0]
-            raise GaaraError(error.code, f"Lost connection. Command {identifier} may still be running "
-                                         "and incurring charges.") from None
+            raise _named(GaaraError(error.code, f"Lost connection. Command {identifier} may still be running "
+                                                "and incurring charges."), identifier) from None
 
 
 def _account(data):
@@ -120,7 +124,7 @@ class CommandHandle:
         self._root = body.get("root", False)
         self.user = _account(data) if data is not None else None
         self._out = self._err = self._skipped = 0
-        self._result = None
+        self._result = self._cut = None
         self._input = _input.Input(invoke, self._id, fresh=data is not None)
 
     @property
@@ -139,12 +143,15 @@ class CommandHandle:
     def read(self, wait: int = 20) -> Optional[dict[str, Any]]:
         """Wait 0 to 20 whole seconds for output. Zero polls immediately, even if both streams are empty.
 
-        Return None after the final response.
+        Return None after the final response. If the command was cut off and its result is unknown, raise
+        outcome_unknown after the last output.
         """
         if type(wait) is not int or not 0 <= wait <= 20:
             raise _invalid("Use a whole number from 0 to 20 for wait.")
         if self._result is not None:
             return None
+        if self._cut:
+            raise _named(GaaraError("outcome_unknown", _CUT), self.id)
         path = _read_path(self.id, self._out, self._err, wait)
         data = _call(self._invoke, "GET", path, poll=wait == 0)
         state = data.get("state")
@@ -157,15 +164,18 @@ class CommandHandle:
         if not all(type(n) is int and n >= 0 for n in (out, err, skipped)):
             raise _unexpected()
         reason = data.get("end_reason")
+        # A server may have reasons that this version doesn't know. None of them counts as a normal end.
+        cut = state == "finished" and (reason not in _REASONS or type(data.get("exit_code")) is not int)
         # The engine may reset both positions when the VM goes away.
-        gone = state == "finished" and reason in ("vm_deleted", "vm_paused_no_credit")
+        gone = cut or state == "finished" and reason in ("vm_deleted", "vm_paused_no_credit")
         gap_out, gap_err = out - self._out - len(stdout), err - self._err - len(stderr)
         if not gone and (gap_out < 0 or gap_err < 0 or gap_out + gap_err != skipped):
             raise _unexpected()
         if state == "finished":
-            if reason not in _REASONS or type(data.get("exit_code")) is not int:
-                raise _unexpected()
             self._input.done.set()
+        if cut:
+            self._cut = True
+        elif state == "finished":
             self._result = dict(command_id=self.id, user=self.user, exit_code=data["exit_code"],
                                 end_reason=reason, timed_out=reason == "time_limit", skipped=self._skipped + skipped)
         elif wait and not stdout and not stderr:
@@ -186,7 +196,7 @@ class CommandHandle:
 
     def stop(self) -> None:
         """Request a stop. Read or wait to confirm termination."""
-        if self._result is None:
+        if self._result is None and not self._cut:
             _call(self._invoke, "POST", _stop_path(self.id))
             self._input.done.set()
 

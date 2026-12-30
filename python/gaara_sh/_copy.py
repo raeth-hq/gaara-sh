@@ -30,7 +30,10 @@ PIECES = 4  # Raw requests at a time, on a server that takes several for one san
 TOGETHER = 500_000_000  # Up to here, all pieces wait next to the finished file if there is room.
 BLOCKS = 6  # Commands at a time, for a private file of root and for a sandbox without room.
 QUICK = 2  # Seconds. A reply has 60, also on a slow line.
-_LOST = ("server_unreachable", "timeout", "server_error")
+
+
+def _lost(error):
+    return error.command_id is not None or error.code in ("server_unreachable", "timeout", "server_error")
 
 
 @lru_cache(maxsize=1)
@@ -303,7 +306,7 @@ class _Pieces:
             # The helper decides whether the pieces may wait in the stage folder.
             first = self.copy.guest("read", offset=0, limit=limit, window=WINDOW, stage=self.copy.stage)
         except GaaraError as error:
-            self.staged = error.code in _LOST
+            self.staged = _lost(error)
             raise
         self._took = time.monotonic() - started
         if not isinstance(first, dict):
@@ -467,7 +470,7 @@ def send(files, source, size, unchanged, name, overwrite, mode, root):
         try:
             plan = _plan(copy.guest("prepare", force=overwrite), size)
         except GaaraError as error:
-            staged = error.code in _LOST or error.message == _no_space().message
+            staged = _lost(error) or error.message == _no_space().message
             raise
         window, together = plan or (max(size, 1), True)
         hidden = plan and ".gaara-" + str(uuid.uuid4())

@@ -4,6 +4,7 @@ import { GaaraError } from "./index.js";
 export const operationDeadline = Symbol("operationDeadline");
 
 const invalid = message => new GaaraError("invalid_request", message);
+const SIGN_IN = "gaaraSignIn: false";
 
 function entries(values, limit) {
   if (!values || typeof values !== "object" || ![null, Object.prototype].includes(Object.getPrototypeOf(values)) ||
@@ -51,7 +52,7 @@ export function requireFeature(config, word) {
   if (!feature(config, word)) throw new GaaraError("not_supported", "This server doesn't support " + word + ".");
 }
 
-export function settings({ timeout, idleTimeout, internet, env, labels: tags }) {
+export function settings({ timeout, idleTimeout, internet, env, labels: tags, gaaraSignIn }) {
   const body = {};
   for (const [field, seconds, min] of [["timeout", timeout, 30], ["idle_timeout", idleTimeout, 60]]) {
     if (seconds === undefined) continue;
@@ -67,6 +68,8 @@ export function settings({ timeout, idleTimeout, internet, env, labels: tags }) 
   }
   if (env !== undefined) body.env = environment(env);
   if (tags !== undefined) body.labels = labels(tags);
+  if (gaaraSignIn !== undefined && typeof gaaraSignIn !== "boolean") throw invalid("Use true or false for gaaraSignIn.");
+  if (gaaraSignIn === false) body.gaara_sign_in = false; // Signed in is what the server does by itself, so it isn't asked for.
   return body;
 }
 
@@ -131,6 +134,18 @@ export function mismatch(info, body) {
   // Older servers with no network support omit this field.
   if (body.internet !== undefined && body.internet !== info.internet &&
       !(body.internet === false && info.internet === undefined)) return "internet";
+  if (body.gaara_sign_in === false && info.gaara_sign_in !== false) return SIGN_IN;
+}
+
+// A server that can't sign in the gaara command inside a sandbox says nothing about it.
+async function signsNobodyIn(transport, info) {
+  if (info.gaara_sign_in !== undefined) return false;
+  try {
+    const { features } = await transport.request("GET", "/api/config", { config: "create" });
+    return Array.isArray(features) && !features.includes("self-key");
+  } catch {
+    return false;
+  }
 }
 
 // For a create, the caller checks the ID. A fork also needs a confirmed source before cleanup.
@@ -141,14 +156,15 @@ export async function confirm(transport, info, body, fork) {
   }
   const field = fork && body.internet !== undefined && info.internet !== body.internet
     ? "internet" : mismatch(info, body);
-  if (!field) return;
+  if (!field || field === SIGN_IN && await signsNobodyIn(transport, info)) return;
   let deleted = false;
   try {
     const receipt = await transport.request("DELETE", "/" + encodeURIComponent(info.id));
     deleted = receipt.ok === true || receipt.deleted === true;
   } catch { /* Report the original mismatch and the need for manual cleanup. */ }
   const target = fork ? "Sandbox " + fork.id : "The sandbox";
-  throw new GaaraError("server_error", "The server didn't confirm " + field + ". " + (deleted
+  // Trying again doesn't change what a server can do, and each try would start another sandbox.
+  throw new GaaraError(field === SIGN_IN ? "not_supported" : "server_error", "The server didn't confirm " + field + ". " + (deleted
     ? "The new sandbox was deleted."
     : "Deletion could not be confirmed. " + target + " may cost money. Check client.list() and call sandbox.delete()."));
 }

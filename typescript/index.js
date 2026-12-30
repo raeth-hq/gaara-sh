@@ -1,5 +1,5 @@
 export { formatPrice } from "./price.js";
-import { Commands } from "./commands.js";
+import { Commands, validID } from "./commands.js";
 import { FileOperations } from "./files.js";
 import * as copies from "./snapshots.js";
 export { Snapshot } from "./snapshots.js";
@@ -12,6 +12,7 @@ import { inspect } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const maxFile = 8 * 1024 ** 2;
+const client = { "Gaara-Client": "typescript" };
 const reasons = new Map([
   ["sandbox_queued", "This new sandbox is still in line. Use delete() to leave the line."],
   ["environment_not_found", "This environment doesn't exist in the workspace of your API key."],
@@ -25,7 +26,11 @@ const reasons = new Map([
   ["permission_denied", "The sandbox account does not have permission to access this file."],
   ["vm_paused_no_credit", "The command stopped because your sandbox ran out of credit. Add credit and run a new command."],
   ["not_ready", "The sandbox is not ready yet. Try again in a few seconds."],
+  ["output_lost", "The command ran, but its output couldn't be delivered. It may be too large or not plain text. " +
+    "Write it to a file and download the file."],
+  ["outcome_unknown", "The command may have run, but its result is unknown. Check the sandbox before you run it again."],
 ]);
+const noOutputYet = "The command ran or may still be running, but its output isn't available yet.";
 const fallback = new Map([
   ["name_taken", "A sandbox with this name already exists. Choose another name."],
   ["capacity", "All machines are busy right now. Try again in a minute."],
@@ -52,6 +57,8 @@ export class GaaraError extends Error {
     this.limit = limit;
     this.retry_after_ms = retry_after_ms;
     this.sandbox_id = null;
+    // Set when the error is about a command that ran, may have run or may still be running.
+    this.command_id = null;
   }
 }
 
@@ -74,12 +81,12 @@ function workspacePath(path) {
   return encodeURIComponent(path);
 }
 
-// Only the engine-backed API reserves command IDs. This replay probe is public.
+// Not every server keeps command IDs. This probe is public.
 async function supportsReplay(base, deadline) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.min(900, deadline - performance.now()));
   try {
-    const res = await fetch(new URL("/api/config", base), { redirect: "error", signal: controller.signal });
+    const res = await fetch(new URL("/api/config", base), { headers: client, redirect: "error", signal: controller.signal });
     return res.ok && (await readBody(res, false, controller.signal, undefined, 65536)).engine === true;
   } catch {
     return false;
@@ -92,6 +99,7 @@ async function supportsReplay(base, deadline) {
 function responseError(data, header, key) {
   const code = data?.code;
   let detail = data?.error;
+  const command = validID(data?.command_id) && !data.command_id.includes(key) ? data.command_id : null;
   if (!known.has(code) || fallback.has(code)) {
     const text = typeof detail === "string" ? detail.trim() : "";
     const safe = key && text && text.length < 400 && !text.includes(key) &&
@@ -99,17 +107,18 @@ function responseError(data, header, key) {
     if (fallback.has(code)) detail = safe ? text : fallback.get(code);
     else if (safe && typeof code === "string" && /^[a-z][a-z0-9_]{1,39}$/.test(code) && !code.includes(key)) detail = text;
     else {
-      const error = serverError();
+      const error = Object.assign(serverError(), { command_id: command });
       if (code !== undefined) error.retryable = false;
       return error;
     }
   }
   const retry = Number(header ?? data.retry_after ?? NaN);
-  const message = reasons.get(code) ?? (typeof detail === "string" && detail && !detail.includes(key)
-    ? detail : "Gaara could not complete the request.");
+  const message = command && code === "not_ready" ? noOutputYet : reasons.get(code) ??
+    (typeof detail === "string" && detail && !detail.includes(key) ? detail : "Gaara could not complete the request.");
   const error = new GaaraError(data.code, message, Number.isFinite(retry) && retry >= 0 ? retry : null,
     Number.isSafeInteger(data.limit) ? data.limit : null,
     Number.isSafeInteger(data.retry_after_ms) && data.retry_after_ms >= 0 ? data.retry_after_ms : null);
+  error.command_id = command;
   // A new refusal can share a name with a local failure such as timeout.
   if (!known.has(code)) error.retryable = false;
   if (data.code === "snapshot_limit") {
@@ -232,7 +241,7 @@ class Transport {
     sensitive = false } = {}) {
     const authenticate = !config || config === "create";
     if (authenticate && !this.#key) throw new GaaraError("not_logged_in", "Supply an API key or set GAARA_API_KEY.");
-    const headers = { "Accept-Encoding": "identity" };
+    const headers = { ...client, "Accept-Encoding": "identity" };
     if (authenticate) headers.Authorization = "Bearer " + this.#key;
     if (this.#environment && !config) Object.assign(headers, await this.#chooseEnvironment(deadline, signal, create));
     const base = snapshots ? this.#base.replace(/sandboxes$/, "snapshots") : this.#base;
@@ -395,7 +404,8 @@ export class Gaara {
   /** From a snapshot, files and environment variables are copied as they are, including passwords
    * and keys. The copy starts signed out of known logins.
    * Omit internet to use the snapshot's saved setting. If unknown, internet access is off.
-   * Labels and time limits are not inherited. The new sandbox costs the usual rate. */
+   * Labels and time limits are not inherited. The new sandbox costs the usual rate.
+   * With gaaraSignIn: false, the gaara command inside the new sandbox isn't signed in. */
   async create(name, size, options) {
     if (name && typeof name === "object" && !Array.isArray(name) && size === undefined && options === undefined) {
       ({ name, size, ...options } = name);
@@ -408,13 +418,14 @@ export class Gaara {
     }
     if (options === undefined) options = {};
     if (!options || typeof options !== "object" || Array.isArray(options) ||
-        Object.keys(options).some(k => !["mode", "idleMinutes", "timeout", "idleTimeout", "internet", "fromSnapshot", "env", "labels", "signal"].includes(k))) {
+        Object.keys(options).some(k => !["mode", "idleMinutes", "timeout", "idleTimeout", "internet", "fromSnapshot", "env", "labels", "gaaraSignIn", "signal"].includes(k))) {
       throw invalid("Check the sandbox create options.");
     }
     const { mode, idleMinutes, signal } = options;
     signal?.throwIfAborted();
     const deadline = Math.min(performance.now() + 60000, options[creation.operationDeadline] ?? Infinity);
-    const asked = mode === undefined && idleMinutes === undefined ? undefined : pause.setting(mode, idleMinutes);
+    const asked = mode === undefined && idleMinutes === undefined ? undefined :
+      pause.setting(mode === undefined ? "standby" : mode, idleMinutes); // Only standby has idle minutes.
     const settings = creation.settings(options);
     if ("fromSnapshot" in options) {
       const info = await copies.restore(this.#transport, options.fromSnapshot, { name, size }, asked, settings, deadline, signal);
@@ -613,7 +624,8 @@ export class Sandbox {
   /** A fork costs the usual sandbox rate. Files and environment variables are copied as they are,
    * including passwords and keys. It starts signed out of known logins.
    * Omit internet to inherit the source setting. If unknown, internet access is off.
-   * Labels and time limits are not inherited. */
+   * Labels and time limits are not inherited.
+   * With gaaraSignIn: false, the gaara command inside the copy isn't signed in. */
   async fork(options) {
     return new Sandbox(this.#transport, await copies.fork(this.#transport, this.id, options));
   }
@@ -633,5 +645,7 @@ export class Sandbox {
     return this.info;
   }
 
+  /** Deletes the sandbox and its files for good. If its server doesn't answer right now, the result has
+   * deletion: "waiting". The sandbox is off your list, and its files are deleted when the server is back. */
   delete() { return this.#transport.request("DELETE", route(this.id)); }
 }

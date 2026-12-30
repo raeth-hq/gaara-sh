@@ -5,11 +5,14 @@ import { environment, requireFeature } from "./create-options.js";
 import { Input, wrap } from "./input.js";
 
 const collection = "/commands";
-const validID = id => typeof id === "string" && /^[\w-][\w.-]{0,255}$/.test(id);
+export const validID = id => typeof id === "string" && /^[\w-][\w.-]{0,255}$/.test(id);
 const readPath = (id, out, err, wait) => collection + "/" + id + "?stdout=" + out + "&stderr=" + err + "&wait=" + wait;
 const stopPath = id => collection + "/" + id + "/stop";
 const reasons = ["exited", "time_limit", "stopped", "vm_deleted", "vm_paused_no_credit"];
 const invalid = message => new GaaraError("invalid_request", message);
+const named = (error, command_id) => Object.assign(error, { command_id: error.command_id ?? command_id });
+const cutOff = id => named(new GaaraError("outcome_unknown",
+  "The command was cut off, and its result is unknown. Check the sandbox before you run it again."), id);
 const unexpected = () => new GaaraError("server_error", "Gaara returned an unexpected command response.");
 
 const longLimit = 86400;
@@ -47,13 +50,14 @@ function retryable(error, method) {
 // A lost start can be replayed only with exactly the same ID and arguments.
 // HTTP readiness retries and the per-request deadline belong to the transport.
 async function call(request, method, path, body, poll = false) {
-  const stopping = path.endsWith("/stop");
+  const stopping = path.endsWith("/stop"), id = body?.command_id ?? path.split(/[/?]/)[2];
   let until = stopping ? performance.now() + 120000 : undefined;
   for (let attempt = 0; ; attempt++) {
     try {
       const deadline = stopping ? Math.min(until, performance.now() + 60000) : undefined;
       return await request(method, path, { body, command: true, deadline, replay: !poll });
     } catch (error) {
+      if (["output_lost", "outcome_unknown"].includes(error.code)) throw named(error, id);
       if (body?.root && ["not_supported", "invalid_request"].includes(error.code)) {
         throw new GaaraError(error.code, "The server refused this command with root access.");
       }
@@ -70,8 +74,7 @@ async function call(request, method, path, body, poll = false) {
         await timers.setTimeout(stopping ? Math.min(left, delay) : delay);
         if (!stopping || performance.now() < until) continue;
       }
-      const id = body?.command_id ?? path.split(/[/?]/)[2];
-      throw new GaaraError(error.code, "Lost connection. Command " + id + " may still be running and incurring charges.");
+      throw named(new GaaraError(error.code, "Lost connection. Command " + id + " may still be running and incurring charges."), id);
     }
   }
 }
@@ -103,6 +106,7 @@ class CommandHandle {
   #err = 0;
   #skipped = 0;
   #result;
+  #cut = false;
   #reading = false;
   #input;
 
@@ -128,6 +132,7 @@ class CommandHandle {
     const { wait = 20 } = options;
     if (!Number.isInteger(wait) || wait < 0 || wait > 20) throw invalid("Use a whole number from 0 to 20 for wait.");
     if (this.#result) return null;
+    if (this.#cut) throw cutOff(this.id);
     if (this.#reading) throw invalid("Read a command from one consumer at a time.");
     this.#reading = true;
     try {
@@ -139,15 +144,17 @@ class CommandHandle {
       this.#user = data.user ?? this.#user ?? "root";
       const stdout = decode(data.stdout), stderr = decode(data.stderr);
       const { next_stdout: out, next_stderr: err, skipped = 0, end_reason, exit_code, state } = data;
+      // A server may have reasons that this version doesn't know. None of them counts as a normal end.
+      const cut = state === "finished" && (!reasons.includes(end_reason) || !Number.isInteger(exit_code));
       // The engine may reset both positions when the VM goes away.
-      const gone = state === "finished" && ["vm_deleted", "vm_paused_no_credit"].includes(end_reason);
+      const gone = cut || state === "finished" && ["vm_deleted", "vm_paused_no_credit"].includes(end_reason);
       const gapOut = out - this.#out - stdout.length, gapErr = err - this.#err - stderr.length;
       if (![out, err, skipped].every(Number.isSafeInteger) || skipped < 0 ||
           (!gone && (gapOut < 0 || gapErr < 0 || gapOut + gapErr !== skipped))) throw unexpected();
       if (state === "finished") {
-        if (!reasons.includes(end_reason) || !Number.isInteger(exit_code)) throw unexpected();
         this.#input.finish();
-        this.#result = Object.freeze({
+        this.#cut = cut;
+        if (!cut) this.#result = Object.freeze({
           command_id: this.id, user: this.user, exit_code, end_reason,
           timed_out: end_reason === "time_limit", skipped: this.#skipped + skipped,
         });
@@ -173,7 +180,7 @@ class CommandHandle {
   }
 
   async stop() {
-    if (!this.#result) await call(this.#request, "POST", stopPath(this.id));
+    if (!this.#result && !this.#cut) await call(this.#request, "POST", stopPath(this.id));
     this.#input.finish();
   }
 }

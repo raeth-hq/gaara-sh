@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { GaaraError } from "./index.js";
 import { fileTools } from "./file-tools.js";
 import { pushFolder } from "./push.js";
-import { receive, send, Turns } from "./copy.js";
+import { receive, send, Turns, unheard } from "./copy.js";
 
 const codes = new Map(Object.entries({
   missing: "not_found", exists: "already_exists", directory: "is_directory",
@@ -57,7 +57,7 @@ export class FileOperations {
   #tools({ root = false, mode = null }) {
     return fileTools({
       sdk: { root, mode }, error,
-      exec: command => this.#commands.run(command, { timeout: 30, root }),
+      exec: command => this.#commands.run(command, { timeout: 30, root }).catch(e => { throw unheard(e, command[4]); }),
       raw: (method, path, body) => this.#request(method, "/files/raw?path=" + encodeURIComponent(path), { binary: true, body }),
     });
   }

@@ -5,6 +5,8 @@ from datetime import datetime
 
 from .client import GaaraError, _invalid, _route
 
+_SIGN_IN = "gaara_sign_in=False"
+
 
 def valid_name(name):
     return (isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,127}", name)
@@ -63,7 +65,7 @@ def require(config, word):
         raise GaaraError("not_supported", f"This server doesn't support {word}.")
 
 
-def settings(timeout, idle_timeout, internet, env=None, tags=None):
+def settings(timeout, idle_timeout, internet, env=None, tags=None, sign_in=None):
     body = {}
     for field, seconds, minimum in (("timeout", timeout, 30), ("idle_timeout", idle_timeout, 60)):
         if seconds is None:
@@ -79,6 +81,10 @@ def settings(timeout, idle_timeout, internet, env=None, tags=None):
         body["env"] = environment(env)
     if tags is not None:
         body["labels"] = labels(tags)
+    if sign_in is not None and type(sign_in) is not bool:
+        raise _invalid("Use True or False for gaara_sign_in.")
+    if sign_in is False:  # Signed in is what the server does by itself, so it isn't asked for.
+        body["gaara_sign_in"] = False
     return body
 
 
@@ -142,6 +148,8 @@ def mismatch(info, body):
     # Older servers with no network support omit this field.
     if "internet" in body and info.get("internet", False) is not body["internet"]:
         return "internet"
+    if "gaara_sign_in" in body and info.get("gaara_sign_in") is not False:
+        return _SIGN_IN
     return None
 
 
@@ -156,6 +164,17 @@ def lifetime(timeout, idle_timeout, omitted):
     return body
 
 
+def _signs_nobody_in(client, info):
+    """A server that can't sign in the gaara command inside a sandbox says nothing about it."""
+    if "gaara_sign_in" in info:
+        return False
+    try:
+        features = client._request("GET", "/api/config", config="create").get("features")
+    except GaaraError:
+        return False
+    return isinstance(features, list) and "self-key" not in features
+
+
 def confirm(client, info, body, *, fork=None):
     """For a create, the caller checks the ID. A fork also needs a confirmed source before cleanup."""
     if fork is not None:
@@ -165,7 +184,7 @@ def confirm(client, info, body, *, fork=None):
                              "It was kept and may cost money. Check client.list() before trying again.")
     field = ("internet" if fork and "internet" in body and info.get("internet") is not body["internet"]
              else mismatch(info, body))
-    if not field:
+    if not field or field == _SIGN_IN and _signs_nobody_in(client, info):
         return
     deleted = False
     try:
@@ -176,4 +195,6 @@ def confirm(client, info, body, *, fork=None):
     target = f"Sandbox {info['id']}" if fork else "The sandbox"
     message = ("The new sandbox was deleted." if deleted else
                f"Deletion could not be confirmed. {target} may cost money. Check client.list() and call sandbox.delete().")
-    raise GaaraError("server_error", f"The server didn't confirm {field}. {message}")
+    # Trying again doesn't change what a server can do, and each try would start another sandbox.
+    code = "not_supported" if field == _SIGN_IN else "server_error"
+    raise GaaraError(code, f"The server didn't confirm {field}. {message}")

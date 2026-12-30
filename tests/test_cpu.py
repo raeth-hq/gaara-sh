@@ -979,7 +979,7 @@ class Examples(unittest.TestCase):
         asyncio.run(exercise())
 
 
-# A separate test name for every lifecycle option that isn't supported. Check rejection
+# A separate test name for every unsupported lifecycle example. Check rejection
 # before provisioning, including on an otherwise fully capable stand-in.
 def rejected_create(feature, value):
     def check(self):

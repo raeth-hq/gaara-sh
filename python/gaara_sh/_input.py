@@ -120,7 +120,8 @@ class Input:
                 result = self._exec(args, min(until, now + 10), request_id)
             except GaaraError as error:
                 if error.code not in _RETRY or getattr(error, "retryable", None) is False:
-                    raise GaaraError(error.code, "Could not send command input.") from None
+                    raise GaaraError(error.code, "Could not confirm the command input. It may have arrived."
+                                     if error.command_id else "Could not send command input.") from None
                 time.sleep(0.1)
                 continue
             if result.get("exit_code") == 127:

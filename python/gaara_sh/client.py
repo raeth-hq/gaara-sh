@@ -16,6 +16,7 @@ from typing import Any, Optional, Union
 from urllib.parse import quote, urlencode, urlsplit
 
 _MAX_FILE = 8 * 1024 ** 2
+_CLIENT = {"Gaara-Client": "python"}
 _LOST_CREATE = "The sandbox may have been created. Check with client.list() before trying again."
 _UNSET: Any = object()
 _REASONS = {
@@ -31,7 +32,12 @@ _REASONS = {
     "permission_denied": "The sandbox account does not have permission to access this file.",
     "vm_paused_no_credit": "The command stopped because your sandbox ran out of credit. Add credit and run a new command.",
     "not_ready": "The sandbox is not ready yet. Try again in a few seconds.",
+    "output_lost": "The command ran, but its output couldn't be delivered. It may be too large or not plain text. "
+                   "Write it to a file and download the file.",
+    "outcome_unknown": "The command may have run, but its result is unknown. "
+                       "Check the sandbox before you run it again.",
 }
+_NO_OUTPUT_YET = "The command ran or may still be running, but its output isn't available yet."
 _FALLBACK = {
     "name_taken": "A sandbox with this name already exists. Choose another name.",
     "capacity": "All machines are busy right now. Try again in a minute.",
@@ -63,6 +69,12 @@ class GaaraError(Exception):
         self.limit: Optional[Union[str, int]] = limit
         self.retry_after_ms = None
         self.sandbox_id: Optional[str] = None
+        # Set when the error is about a command that ran, may have run or may still be running.
+        self.command_id: Optional[str] = None
+
+
+def _valid_id(identifier):
+    return isinstance(identifier, str) and re.fullmatch(r"[\w-][\w.-]{0,255}", identifier, re.ASCII)
 
 
 def _invalid(message):
@@ -113,6 +125,9 @@ def _error(data, header, key):
     code = data.get("code")
     known = isinstance(code, str) and code in _KNOWN
     message = data.get("error")
+    command = data.get("command_id")
+    if not _valid_id(command) or key in command:
+        command = None
     if not known or code in _FALLBACK:
         text = message.strip() if isinstance(message, str) else ""
         # Match the CLI's limit in UTF-16 code units, including supplementary characters.
@@ -125,6 +140,7 @@ def _error(data, header, key):
             message = text
         else:
             error = _unexpected()
+            error.command_id = command
             if "code" in data:
                 error.retryable = False
             return error
@@ -134,11 +150,12 @@ def _error(data, header, key):
         delay = None
     if delay is not None and (not math.isfinite(delay) or delay < 0):
         delay = None
-    message = _REASONS.get(code, message)
+    message = _NO_OUTPUT_YET if command and code == "not_ready" else _REASONS.get(code, message)
     if code not in _REASONS and (not isinstance(message, str) or not message or key in message):
         message = "Gaara could not complete the request."
     limit = data.get("limit")
     error = GaaraError(code, message, delay, limit if type(limit) is int else None)
+    error.command_id = command
     if not known:
         # A new refusal can share a name with a local failure such as timeout.
         error.retryable = False
@@ -190,6 +207,20 @@ def _read(response, binary, deadline, connection, max_bytes):
     return result
 
 
+def _early(conn, cause):
+    """Return a refusal that arrived before the whole body was sent, or raise the lost connection."""
+    try:
+        conn.sock.settimeout(2)
+        response = conn.getresponse()
+        response.will_close = True  # Half a request was sent, so nobody may use this connection again.
+        data = _read(response, False, time.monotonic() + 2, conn, 65536)
+    except (AttributeError, GaaraError, OSError, http.client.HTTPException, ValueError):
+        raise cause from None  # An AttributeError: another thread stopped the transfer and closed the socket.
+    if response.status < 400 or not isinstance(data.get("code"), str):
+        raise cause
+    return response, data
+
+
 from .snapshots import Snapshot, Snapshots
 
 
@@ -226,13 +257,13 @@ class Gaara:
         self.snapshots = Snapshots(self)
 
     def _supports_replay(self, deadline):
-        # The engine-less demo ignores command IDs. This probe is public.
+        # Not every server keeps command IDs. This probe is public.
         budget = min(0.9, deadline - time.monotonic())
         if budget <= 0:
             return False
         conn = self._connection(self._host, self._port, timeout=budget)
         try:
-            conn.request("GET", "/api/config")
+            conn.request("GET", "/api/config", headers=dict(_CLIENT))
             with conn.getresponse() as res:
                 return res.status == 200 and _read(res, False, time.monotonic() + budget, conn, 65536).get("engine") is True
         except (GaaraError, http.client.HTTPException, OSError, ValueError):
@@ -282,7 +313,9 @@ class Gaara:
         authenticate = not config or config == "create"
         if authenticate and not self._key:
             raise GaaraError("not_logged_in", "Supply an API key or set GAARA_API_KEY.")
-        headers = {"Authorization": "Bearer " + self._key} if authenticate else {}
+        headers = dict(_CLIENT)
+        if authenticate:
+            headers["Authorization"] = "Bearer " + self._key
         if self._environment and not config:
             headers.update(self._choose_environment(deadline, create or create_key is not None))
         # Commands resumes live calls using the original job ID and offsets.
@@ -320,19 +353,30 @@ class Gaara:
             create_sent = False
             started = time.monotonic()
             try:
+                # Connect first, unless the caller keeps its connection. So below, a lost one was lost while sending.
                 if flight:
                     flight.connect(conn)
+                elif conn.sock is None:
+                    conn.connect()
                 base = self._base.removesuffix("sandboxes") + "snapshots" if snapshots else self._base
-                conn.request(method, "/api/config" if config else base + path, body, headers)
-                create_sent = create
-                if conn.sock is not None:
-                    conn.sock.settimeout(max(0.001, attempt_end - time.monotonic()))
-                with conn.getresponse() as response:
+                early = data = None
+                try:
+                    conn.request(method, "/api/config" if config else base + path, body, headers)
+                except (TimeoutError, socket.timeout):
+                    raise
+                except OSError as cause:
+                    early, data = _early(conn, cause)
+                else:
+                    create_sent = create
+                    if conn.sock is not None:
+                        conn.sock.settimeout(max(0.001, attempt_end - time.monotonic()))
+                with early or conn.getresponse() as response:
                     ok = 200 <= response.status < 300
                     limit = 65536 if config else 24 * 1024**2 if command else max_json
                     gateway = live_command and response.status >= 500
                     try:
-                        data = _read(response, binary and ok and method == "GET", attempt_end, conn, limit)
+                        if early is None:
+                            data = _read(response, binary and ok and method == "GET", attempt_end, conn, limit)
                     except (GaaraError, ValueError):
                         if not gateway:
                             raise
@@ -457,11 +501,13 @@ class Gaara:
                timeout: Optional[int] = None, idle_timeout: Optional[int] = None,
                internet: Optional[bool] = None, from_snapshot: str = _UNSET,
                env: Optional[dict[str, str]] = None,
-               labels: Optional[dict[str, str]] = None, _deadline=None) -> Sandbox:
+               labels: Optional[dict[str, str]] = None, gaara_sign_in: Optional[bool] = None,
+               _deadline=None) -> Sandbox:
         """From a snapshot, files and environment variables are copied as they are, including passwords
         and keys. The copy starts signed out of known logins.
         Omit internet to use the snapshot's saved setting. If unknown, internet access is off.
         Labels and time limits are not inherited. The new sandbox costs the usual rate.
+        With gaara_sign_in=False, the gaara command inside the new sandbox isn't signed in.
         """
         from . import _create_options, mode as pause
 
@@ -469,11 +515,12 @@ class Gaara:
         body = {k: v for k, v in (("name", name), ("size", size)) if v is not None}
         if not all(isinstance(value, str) for value in body.values()):
             raise _invalid("Supply a name and size as text.")
-        settings = _create_options.settings(timeout, idle_timeout, internet, env, labels)
+        settings = _create_options.settings(timeout, idle_timeout, internet, env, labels, gaara_sign_in)
         body.update(settings)
         asked = None
         if mode is not None or idle_minutes is not None:
-            asked = pause.setting(mode, idle_minutes)
+            # Only standby has idle minutes, so they alone choose it.
+            asked = pause.setting("standby" if mode is None else mode, idle_minutes)
             body.update(asked)
         if from_snapshot is not _UNSET:
             return Sandbox(self, self.snapshots._restore(from_snapshot, body, asked, settings, deadline))
@@ -732,17 +779,19 @@ class Sandbox:
         return self._client.snapshots._take(self, name)
 
     def fork(self, name: Optional[str] = None, timeout: Optional[int] = None,
-             idle_timeout: Optional[int] = None, *, internet: bool = _UNSET, _deadline=None) -> Sandbox:
+             idle_timeout: Optional[int] = None, *, internet: bool = _UNSET,
+             gaara_sign_in: Optional[bool] = None, _deadline=None) -> Sandbox:
         """A fork costs the usual sandbox rate. Files and environment variables are copied as they are,
         including passwords and keys. It starts signed out of known logins.
         Omit internet to inherit the source setting. If unknown, internet access is off.
         Labels and time limits are not inherited.
+        With gaara_sign_in=False, the gaara command inside the copy isn't signed in.
         """
         if internet is not _UNSET and type(internet) is not bool:
             raise _invalid("Use true or false for internet.")
         deadline = min(time.monotonic() + 60, _deadline if _deadline is not None else math.inf)
         return Sandbox(self._client, self._client.snapshots._fork(
-            self.id, name, timeout, idle_timeout, None if internet is _UNSET else internet, deadline))
+            self.id, name, timeout, idle_timeout, None if internet is _UNSET else internet, deadline, gaara_sign_in))
 
     def save(self) -> dict[str, Any]:
         """Save a paused sandbox to disk. Call pause() first."""
@@ -764,4 +813,7 @@ class Sandbox:
         return self.info
 
     def delete(self) -> dict[str, Any]:
+        """Delete the sandbox and its files for good. If its server doesn't answer right now, the result has
+        "deletion": "waiting". The sandbox is off your list, and its files are deleted when the server is back.
+        """
         return self._invoke("DELETE", "")

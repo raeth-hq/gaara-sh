@@ -1,10 +1,15 @@
 {
   "name": "gaara-sh",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Create Gaara sandboxes, run commands and manage files.",
   "author": "Raeth Corporation",
   "homepage": "https://gaara.sh",
   "documentation": "https://docs.gaara.sh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/raeth-hq/gaara-sh.git",
+    "directory": "typescript"
+  },
   "license": "MIT",
   "type": "module",
   "engines": {

@@ -37,7 +37,8 @@ export interface CommandSummary {
 export interface AttachedCommand extends AsyncIterable<CommandChunk> {
   readonly id: string;
   readonly user: "gaara" | "root" | undefined;
-  /** Wait 0 to 20 whole seconds for output (default 20). Zero polls immediately, even if both streams are empty. */
+  /** Wait 0 to 20 whole seconds for output (default 20). Zero polls immediately, even if both streams are empty.
+   * If the command was cut off and its result is unknown, this throws outcome_unknown after the last output. */
   read(options?: { wait?: number }): Promise<CommandChunk | null>;
   wait(): Promise<CommandStatus>;
   stop(): Promise<void>;

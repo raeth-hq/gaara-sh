@@ -2,7 +2,7 @@ import { GaaraError } from "./index.js";
 
 const modes = ["instant", "standby", "always-on"];
 const [, standby, always] = modes;
-const min = 1, max = 1440, defaultIdle = 10;
+const min = 1, max = 1440, defaultIdle = 5;
 const minutes = n => Number.isInteger(n) && n >= min && n <= max;
 const unsupported = () => new GaaraError("not_supported", "This server doesn't support that pause mode.");
 

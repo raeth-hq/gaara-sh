@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "gaara-sh"
-version = "0.2.3"
+version = "0.2.4"
 description = "Create Gaara sandboxes, run commands and manage files."
 readme = "README.md"
 license = "MIT AND Apache-2.0"
@@ -21,6 +21,7 @@ name = "Raeth Corporation"
 [project.urls]
 Homepage = "https://gaara.sh"
 Documentation = "https://docs.gaara.sh"
+Source = "https://github.com/raeth-hq/gaara-sh"
 
 [tool.uv.build-backend]
 module-root = ""

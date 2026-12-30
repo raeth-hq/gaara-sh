@@ -175,6 +175,30 @@ finally:
     box.delete()
 ```
 
+## The gaara command inside a sandbox
+
+The `gaara` command inside a new sandbox can be signed in for that sandbox. Programs in there can then
+open more sandboxes, and those cost money too. Turn this off for code you don't trust:
+
+```python
+from gaara_sh import Gaara
+
+box = Gaara().create(gaara_sign_in=False)
+try:
+    print(box.run("id")["stdout"], end="")
+finally:
+    box.delete()
+```
+
+`fork()` takes the same option. If it stays unclear whether the command is signed in, the new sandbox
+is deleted and you get an error.
+
+## When a command has no result
+
+`output_lost` means that a command ran, but its output couldn't be delivered. `outcome_unknown` means
+that it may have run and nobody knows how it ended. Check the sandbox before you run it again.
+`error.command_id` is the ID of that command.
+
 ## CPU sandboxes
 
 ```python
@@ -217,6 +241,19 @@ The error `environment_not_found` means that the workspace has no environment
 with this name. If you choose one but environments aren't available for your
 account yet, every call ends with `not_supported`.
 
+## Changes in 0.2.4
+
+- `standby` without idle minutes now waits 5 quiet minutes before it pauses. Before, it was 10.
+- `create(idle_minutes=20)` works without a mode and means `standby`.
+- `gaara_sign_in=False` for `create()` and `fork()`. See
+  [The gaara command inside a sandbox](#the-gaara-command-inside-a-sandbox).
+- New error codes `output_lost` and `outcome_unknown`, and `error.command_id`. See
+  [When a command has no result](#when-a-command-has-no-result). Before, it could look as if the
+  command had never started.
+- If the server of a sandbox doesn't answer, `delete()` can return `"deletion": "waiting"`. The sandbox
+  is off your list, and its files are deleted when the server is back.
+- `gaara_sh.__version__` is the version you have installed.
+
 ## Changes in 0.2.3
 
 - Choose an environment of your workspace. See
@@ -258,7 +295,6 @@ Harbor runs on your computer. Keep your computer on and online until the run end
 
 ## Changes in 0.2.1
 
-- Downloads of large files are several times faster, also as root. Uploads of large files are a little faster.
 - A single file can now be larger than 500 MB, as long as the VM has room.
 - Ctrl-C during a copy no longer leaves a temporary folder in the VM or a partial file on your computer.
 - In Python, a file that changes while it is being uploaded now ends the upload with an error.

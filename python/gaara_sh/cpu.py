@@ -25,7 +25,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
 
-from .client import Gaara, GaaraError, _encode
+from .client import Gaara, GaaraError, _REASONS, _encode
 from .files import _MissingPath
 from .snapshots import Snapshot
 
@@ -38,7 +38,7 @@ class GaaraSandboxError(GaaraError):
         self.headers = dict(headers or {})
         self.code = code
         self.source = source
-        self.sandbox_id = None
+        self.sandbox_id = self.command_id = None
 
     @property
     def error_code(self):
@@ -173,6 +173,16 @@ _register("permission_denied", GaaraFileAccessDeniedError, 403, "Permission deni
 _register("file_not_found", GaaraFileNotFoundError, 404, "The file was not found.")
 _register("input_closed", GaaraCommandAlreadyCompletedError, 410, "The command input is closed.")
 _register("output_expired", GaaraGoneError, 410, "The command output has expired.")
+# Not a conflict. A caller may repeat after one of those, and these commands may have run.
+for _code in ("output_lost", "outcome_unknown"):
+    _register(_code, GaaraSandboxError, 409, _REASONS[_code])
+
+
+def _safe(exc, fallback):
+    """Words for a command that don't repeat what the server said, and don't claim that it never ran."""
+    if exc.command_id and exc.code not in ("output_lost", "command_not_found", "output_expired"):
+        return _COMMAND_ERRORS["outcome_unknown"]
+    return _COMMAND_ERRORS.get(exc.code, fallback)
 
 
 def _call(fn, *args, **kwargs):
@@ -193,12 +203,12 @@ def _call(fn, *args, **kwargs):
         message = exc.message
         if "keep_background" in kwargs or "pty" in kwargs:
             # A rejected payload may echo argv, including command-scoped credentials.
-            message = _COMMAND_ERRORS.get(exc.code, "Gaara could not start the command.")
+            message = _safe(exc, "Gaara could not start the command.")
         elif kwargs.get("env") or "set" in kwargs:
             if exc.code == "not_supported" and message == _OLD_VM_ENV:
                 status = 422
             else:
-                message = _COMMAND_ERRORS.get(exc.code, "Gaara could not set the sandbox environment.")
+                message = _safe(exc, "Gaara could not set the sandbox environment.")
         if exc.sandbox_id and exc.sandbox_id not in message:
             if "The new sandbox was deleted." in exc.message:
                 message += f" Deleted sandbox ID {exc.sandbox_id}."
@@ -207,6 +217,7 @@ def _call(fn, *args, **kwargs):
         error = cls(message, status, code=exc.code)
         error.retry_after = exc.retry_after
         error.sandbox_id = exc.sandbox_id
+        error.command_id = exc.command_id
         raise error from None
 
 

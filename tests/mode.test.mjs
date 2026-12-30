@@ -18,7 +18,7 @@ async function exercise() {
     error instanceof GaaraError && error.code === code && check(error));
   const plain = await client.create("plain");
   assert.equal(plain.mode, undefined);
-  for (const options of [{ mode: "unknown" }, { idleMinutes: 10 }, { mode: "always", idleMinutes: 5 },
+  for (const options of [{ mode: "unknown" }, { idleMinutes: 0 }, { idleMinutes: 1441 }, { mode: "always", idleMinutes: 5 },
     { mode: "instant", idleMinutes: 0 }, { mode: "standby", idle_minutes: 10 }]) {
     await fails(client.create("bad", options), "invalid_request");
   }
@@ -26,6 +26,8 @@ async function exercise() {
     await fails(plain.setMode("standby", n), "invalid_request");
   }
   await fails(client.create("off", { mode: "instant" }), "not_supported");
+  await fails(client.create("off", { idleMinutes: 7 }), "not_supported");
+  await fails(plain.setMode(undefined, 7), "invalid_request");
   await fails(plain.setMode("always-on"), "not_supported");
   await fails(client.create("limited", { mode: "standby" }), "not_supported");
   await fails(client.create("conflict", { mode: "always" }), "server_error",
@@ -33,13 +35,15 @@ async function exercise() {
   const box = await client.create("demo", "small", { mode: "standby", idleMinutes: 20 });
   assert.equal(box.mode, "standby");
   assert.equal(box.idleMinutes, 20);
+  const quiet = await client.create("quiet", { idleMinutes: 7 });
+  assert.deepEqual([quiet.mode, quiet.idleMinutes], ["standby", 7]);
   assert.equal((await box.setMode("always")).mode, "always-on");
   assert.equal(box.idleMinutes, undefined);
   assert.equal(box.state, "frozen");
   await box.setMode("standby");
   assert.equal(box.mode, "standby");
-  assert.equal(box.idleMinutes, 10);
-  await fails(box.setMode("instant"), "server_error", e => /standby.*10 min/.test(e.message));
+  assert.equal(box.idleMinutes, 5);
+  await fails(box.setMode("instant"), "server_error", e => /standby.*\(5 min/.test(e.message));
   assert.equal(box.mode, "standby");
   await box.setMode("standby", 1);
   await box.setMode("standby", 1440);
@@ -56,7 +60,7 @@ async function fixture(t, python) {
   const home = mkdtempSync(join(tmpdir(), "gaara-sh-mode-"));
   const root = "/v1/sandboxes";
   let config = 0, creates = 0, patches = 0, reads = 0;
-  const settings = [{ mode: "always-on" }, { mode: "standby", idle_minutes: 10 }, { mode: "instant" },
+  const settings = [{ mode: "always-on" }, { mode: "standby", idle_minutes: 5 }, { mode: "instant" },
     { mode: "standby", idle_minutes: 1 }, { mode: "standby", idle_minutes: 1440 }, ...Array(3).fill({ mode: "instant" })];
   const box = { id: "sbx_1", state: "frozen", pause_modes: [] };
   let current;
@@ -65,9 +69,9 @@ async function fixture(t, python) {
     if (req.url === "/api/config") {
       assert.equal(req.method, "GET");
       assert.ok(!req.headers.authorization);
-      if (++config <= 2) return reply({});
-      if (config === 3) return reply({ features: ["modes"], pause_modes: ["instant"] });
-      if (config <= 6) return reply({ features: ["modes"] });
+      if (++config <= 3) return reply({});
+      if (config === 4) return reply({ features: ["modes"], pause_modes: ["instant"] });
+      if (config <= 8) return reply({ features: ["modes"] });
       return reply({ pause_modes: ["instant", "standby", "always-on"] });
     }
     assert.ok(req.headers.authorization === "Bearer local-fixture");
@@ -76,7 +80,7 @@ async function fixture(t, python) {
       const body = JSON.parse(await text(req));
       assert.deepEqual(body, [{ name: "plain" }, { name: "conflict", mode: "always-on" },
         { name: "demo", size: "small", mode: "standby", idle_minutes: 20 },
-        { name: "lost", mode: "standby", idle_minutes: 20 }][creates++]);
+        { name: "quiet", mode: "standby", idle_minutes: 7 }, { name: "lost", mode: "standby", idle_minutes: 20 }][creates++]);
       if (body.name === "lost") return res.destroy();
       if (body.name === "conflict") return reply({ ...box, name: body.name, mode: "instant" });
       return reply({ ...box, ...body });
@@ -112,7 +116,7 @@ async function fixture(t, python) {
   const [[code], stderr] = await Promise.all([once(child, "close"), text(child.stderr)]);
   assert.ok(!stderr.includes("local-fixture"));
   assert.equal(code, 0, stderr);
-  assert.deepEqual({ creates, patches, reads, config }, { creates: 4, patches: 8, reads: 2, config: 14 });
+  assert.deepEqual({ creates, patches, reads, config }, { creates: 5, patches: 8, reads: 2, config: 16 });
 }
 
 if (process.argv[2] === "exercise") await exercise();

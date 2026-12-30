@@ -189,8 +189,8 @@ class Snapshots:
         data = _request(self._client, "POST", "", options, deadline=deadline)
         return self._finish(data, source.source_id, data.get("from_snapshot_id"), source.id, options, asked)
 
-    def _fork(self, identifier, name, timeout, idle_timeout, internet, deadline):
-        settings = creation.settings(timeout, idle_timeout, internet)
+    def _fork(self, identifier, name, timeout, idle_timeout, internet, deadline, sign_in=None):
+        settings = creation.settings(timeout, idle_timeout, internet, sign_in=sign_in)
         body = dict(settings)
         if name is not None:
             body["name"] = _name(name)

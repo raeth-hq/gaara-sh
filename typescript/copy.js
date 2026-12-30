@@ -13,7 +13,16 @@ const PIECES = 4; // Raw requests at a time, on a server that takes several for 
 const TOGETHER = 500000000; // Up to here, all pieces wait next to the finished file if there is room.
 const BLOCKS = 6; // Commands at a time, for a private file of root and for a sandbox without room.
 const QUICK = 2000; // Milliseconds. A reply has 60 seconds, also on a slow line.
-const lost = ["server_unreachable", "timeout", "server_error"];
+const lost = error => error.command_id != null || ["server_unreachable", "timeout", "server_error"].includes(error.code);
+const changing = ["put", "push", "move", "remove", "mkdir", "chmod"];
+
+// The command's own sentence is for commands that people write themselves, not for one of these.
+export function unheard(error, op) {
+  if (error.command_id == null) return error;
+  return Object.assign(problem(error.code, changing.includes(op)
+    ? "The sandbox may have changed. Check the destination before retrying."
+    : "The answer from the sandbox didn't arrive. Try again in a moment."), { command_id: error.command_id });
+}
 
 let source;
 const script = () => source ??= fs.readFileSync(new URL("./copy-guest.py", import.meta.url), "utf8");
@@ -242,7 +251,8 @@ class Copy {
       try { data = JSON.parse(reply.stdout); } catch { throw unexpected(); }
       if (!data || typeof data !== "object" || !("result" in data || "error" in data)) throw unexpected();
     } catch (error) {
-      if (op === "put" && lost.includes(error.code)) {
+      if (error.command_id != null) throw unheard(error, op);
+      if (op === "put" && lost(error)) {
         throw problem("server_unreachable", "The sandbox may have changed. Check the destination before retrying.");
       }
       throw error;
@@ -317,7 +327,7 @@ class Pieces {
       first = await flight.result(flight.start(() =>
         copy.guest("read", { offset: 0, limit, window: WINDOW, stage: copy.stage })));
     } catch (error) {
-      this.staged = lost.includes(error.code) || error.code === "interrupted";
+      this.staged = lost(error) || error.code === "interrupted";
       throw error;
     }
     this.#took = performance.now() - started;
@@ -485,7 +495,7 @@ export async function send(server, fd, path, { overwrite: force = false, mode = 
     try {
       chosen = plan(await flight.result(flight.start(() => copy.guest("prepare", { force }))), size);
     } catch (error) {
-      staged = lost.includes(error.code) || error.code === "interrupted" || error.message === noSpace().message;
+      staged = lost(error) || error.code === "interrupted" || error.message === noSpace().message;
       throw error;
     }
     const { window, together } = chosen ?? { window: Math.max(size, 1), together: 1 };

@@ -2,6 +2,15 @@
 
 Both packages have the same version number.
 
+## 0.2.4
+
+- `standby` without idle minutes waits 5 quiet minutes before it pauses. Before, it was 10.
+- Idle minutes without a mode mean `standby`.
+- If a command has no result, the error says why with the new codes `output_lost` and `outcome_unknown`, and it has the ID of the command.
+- If the server of a sandbox doesn't answer, deleting the sandbox can return `waiting`. The sandbox is off your list, and its files are deleted when the server is back.
+- Create or copy a sandbox in which the `gaara` command isn't signed in: `gaara_sign_in=False` in Python, `gaaraSignIn: false` in TypeScript.
+- Python: `gaara_sh.__version__` is the version you have installed.
+
 ## 0.2.3
 
 - Choose an environment of your workspace.

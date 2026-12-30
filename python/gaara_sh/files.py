@@ -152,8 +152,14 @@ class FileOperations:
             if not isinstance(result, dict) or not ("result" in result or "error" in result):
                 raise _unexpected()
         except (GaaraError, ValueError) as exc:
-            if changing and getattr(exc, "code", "server_error") in ("server_error", "server_unreachable", "timeout"):
-                raise GaaraError("server_unreachable", "The sandbox may have changed. Check the destination before retrying.") from None
+            code, command = getattr(exc, "code", "server_error"), getattr(exc, "command_id", None)
+            if command or changing and code in ("server_error", "server_unreachable", "timeout"):
+                # The command's own sentence is for commands that people write themselves.
+                error = GaaraError(code if command else "server_unreachable",
+                                   "The sandbox may have changed. Check the destination before retrying." if changing
+                                   else "The answer from the sandbox didn't arrive. Try again in a moment.")
+                error.command_id = command
+                raise error from None
             if isinstance(exc, GaaraError):
                 raise
             raise _unexpected() from None

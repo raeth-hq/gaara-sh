@@ -25,6 +25,8 @@ export class GaaraError extends Error {
   readonly needed_micros?: number | null;
   readonly credit_micros?: number | null;
   readonly sandbox_id: string | null;
+  /** Set when the error is about a command that ran, may have run or may still be running. */
+  readonly command_id: string | null;
 }
 
 export type PauseMode = "instant" | "standby" | "always-on";
@@ -46,9 +48,12 @@ export interface CreateOptions extends PauseOptions {
   /** Idle seconds until deletion, from 60 to 86400. */
   idleTimeout?: number;
   internet?: boolean;
+  /** With false, the gaara command inside the new sandbox isn't signed in. */
+  gaaraSignIn?: boolean;
 }
 
 export interface SandboxInfo {
+  gaara_sign_in?: boolean;
   from_snapshot_id?: string;
   forked_from?: string;
   env_names?: string[];
@@ -137,7 +142,9 @@ export class Sandbox {
    * Labels and time limits are not inherited. */
   fork(options?: ForkOptions): Promise<Sandbox>;
   wake(): Promise<SandboxInfo>;
-  delete(): Promise<{ ok: boolean }>;
+  /** Deletes the sandbox and its files for good. If its server doesn't answer right now, the result has
+   * deletion: "waiting". The sandbox is off your list, and its files are deleted when the server is back. */
+  delete(): Promise<{ ok: boolean; deletion?: string; message?: string }>;
 }
 
 export class Gaara {

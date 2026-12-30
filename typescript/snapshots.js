@@ -207,7 +207,7 @@ export async function restore(transport, reference, options, asked, settings, de
 
 export async function fork(transport, id, options = {}) {
   if (!options || typeof options !== "object" || Array.isArray(options) ||
-      Object.keys(options).some(k => !["name", "timeout", "idleTimeout", "internet", "signal"].includes(k))) {
+      Object.keys(options).some(k => !["name", "timeout", "idleTimeout", "internet", "gaaraSignIn", "signal"].includes(k))) {
     throw invalid("Check the sandbox fork options.");
   }
   const { signal } = options;

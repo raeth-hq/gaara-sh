@@ -4,7 +4,7 @@ from .client import GaaraError
 
 _MODES = ("instant", "standby", "always-on")
 _, _STANDBY, _ALWAYS = _MODES
-_MIN, _MAX, _DEFAULT = 1, 1440, 10
+_MIN, _MAX, _DEFAULT = 1, 1440, 5
 
 
 def _minutes(n):
