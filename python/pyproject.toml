@@ -1,0 +1,32 @@
+[build-system]
+requires = ["uv_build>=0.12,<0.13"]
+build-backend = "uv_build"
+
+[project]
+name = "gaara-sh"
+version = "0.2.3"
+description = "Create Gaara sandboxes, run commands and manage files."
+readme = "README.md"
+license = "MIT AND Apache-2.0"
+license-files = [
+    "LICENSE",
+    "LICENSE-APACHE",
+]
+requires-python = ">=3.9"
+dependencies = []
+
+[[project.authors]]
+name = "Raeth Corporation"
+
+[project.urls]
+Homepage = "https://gaara.sh"
+Documentation = "https://docs.gaara.sh"
+
+[tool.uv.build-backend]
+module-root = ""
+source-exclude = [
+    "**/tests/**",
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/example.py",
+]

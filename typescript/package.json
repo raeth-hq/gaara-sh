@@ -1,0 +1,48 @@
+{
+  "name": "gaara-sh",
+  "version": "0.2.3",
+  "description": "Create Gaara sandboxes, run commands and manage files.",
+  "author": "Raeth Corporation",
+  "homepage": "https://gaara.sh",
+  "documentation": "https://docs.gaara.sh",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    },
+    "./cpu": {
+      "types": "./cpu.d.ts",
+      "import": "./cpu.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "cpu.js",
+    "cpu.d.ts",
+    "commands.js",
+    "commands.d.ts",
+    "input.js",
+    "input-guest.py",
+    "desktop.js",
+    "desktop.d.ts",
+    "create-options.js",
+    "mode.js",
+    "price.js",
+    "files.js",
+    "files.d.ts",
+    "file-tools.js",
+    "push.js",
+    "copy.js",
+    "copy-guest.py",
+    "snapshots.js",
+    "snapshots.d.ts"
+  ]
+}

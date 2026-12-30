@@ -1,0 +1,154 @@
+import { GaaraError } from "./index.js";
+
+// Internal operation deadline from the CPU client. The public timeout is a VM lifetime.
+export const operationDeadline = Symbol("operationDeadline");
+
+const invalid = message => new GaaraError("invalid_request", message);
+
+function entries(values, limit) {
+  if (!values || typeof values !== "object" || ![null, Object.prototype].includes(Object.getPrototypeOf(values)) ||
+      Reflect.ownKeys(values).length > limit || Reflect.ownKeys(values).length !== Object.keys(values).length) {
+    throw invalid("Supply a string map with at most " + limit + " entries.");
+  }
+  return Object.entries(values);
+}
+
+const validName = name => typeof name === "string" && /^[A-Za-z_][A-Za-z_0-9]{0,127}$/.test(name) &&
+  !["HOME", "USER", "LOGNAME", "SHELL"].includes(name) && !name.startsWith("GAARA_");
+
+export function environment(values) {
+  const pairs = entries(values, 100);
+  let size = 0;
+  for (const [key, value] of pairs) {
+    if (!validName(key)) throw invalid("Invalid or reserved environment variable name.");
+    if (typeof value !== "string" || value.includes("\0") || !value.isWellFormed()) {
+      throw invalid("Supply environment values as UTF-8 text without NUL.");
+    }
+    size += key.length + Buffer.byteLength(value);
+  }
+  if (size > 65536) throw invalid("Environment variables exceed 64 KiB.");
+  return Object.fromEntries(pairs);
+}
+
+export function labels(values, filter = false) {
+  const pairs = entries(values, 20);
+  for (const [key, value] of pairs) {
+    if (!/^[A-Za-z0-9._/-]{1,63}$/.test(key)) throw invalid("Invalid label key.");
+    if (filter && value === null) continue;
+    if (typeof value !== "string" || !value.isWellFormed() || [...value].length > 255) {
+      throw invalid("Supply label values of up to 255 characters.");
+    }
+  }
+  return Object.fromEntries(pairs);
+}
+
+export const names = value => Array.isArray(value) && value.length <= 100 &&
+  value.every(validName) && new Set(value).size === value.length;
+
+export const feature = (config, word) => Array.isArray(config.features) && config.features.includes(word);
+
+export function requireFeature(config, word) {
+  if (!feature(config, word)) throw new GaaraError("not_supported", "This server doesn't support " + word + ".");
+}
+
+export function settings({ timeout, idleTimeout, internet, env, labels: tags }) {
+  const body = {};
+  for (const [field, seconds, min] of [["timeout", timeout, 30], ["idle_timeout", idleTimeout, 60]]) {
+    if (seconds === undefined) continue;
+    if (!Number.isInteger(seconds) || seconds < min || seconds > 86400) {
+      throw new GaaraError("invalid_request", "Use a whole number from " + min + " to 86400 seconds for " +
+        (field === "timeout" ? "timeout" : "idleTimeout") + ".");
+    }
+    body[field] = seconds;
+  }
+  if (internet !== undefined) {
+    if (typeof internet !== "boolean") throw new GaaraError("invalid_request", "Use true or false for internet.");
+    body.internet = internet;
+  }
+  if (env !== undefined) body.env = environment(env);
+  if (tags !== undefined) body.labels = labels(tags);
+  return body;
+}
+
+export const timed = body => body.timeout !== undefined || body.idle_timeout !== undefined;
+
+// This check is account-specific. The public client.config() stays anonymous.
+export async function config(transport, body) {
+  const required = ["env", "labels"].filter(word => body[word] !== undefined);
+  if (!timed(body) && !required.length) return;
+  let config;
+  try {
+    config = await transport.request("GET", "/api/config", { config: "create" });
+  } catch (error) {
+    if (error.code === "not_logged_in") throw error;
+    if (required.length) throw new GaaraError("not_supported", "Couldn't confirm the requested settings. No sandbox was created.");
+    throw new GaaraError("not_supported", "Couldn't confirm sandbox time limits. No sandbox was created.");
+  }
+  for (const word of required) requireFeature(config, word);
+  if (timed(body) && !feature(config, "lifetime")) {
+    throw new GaaraError("not_supported", "This server doesn't support sandbox time limits. No sandbox was created.");
+  }
+  return config;
+}
+
+function expires(info) {
+  // The absolute clock starts at the first running state.
+  const date = info.expires_at;
+  if (date === null) return ["queued", "starting", "waking"].includes(info.state);
+  if (typeof date !== "string" || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(date)) return false;
+  // Date.parse alone rolls an invalid day into the following month.
+  const day = date.slice(0, 10);
+  return !day.startsWith("0000") && Number.isFinite(Date.parse(date)) && new Date(day).toISOString().startsWith(day);
+}
+
+export function lifetime(options) {
+  if (!options || typeof options !== "object" || Array.isArray(options) ||
+      Object.keys(options).some(key => !["timeout", "idleTimeout"].includes(key))) {
+    throw invalid("Supply timeout or idleTimeout.");
+  }
+  const { timeout, idleTimeout } = options;
+  const body = settings({ timeout: timeout ?? undefined, idleTimeout: idleTimeout ?? undefined });
+  if (timeout === null) body.timeout = null;
+  if (idleTimeout === null) body.idle_timeout = null;
+  if (!timed(body)) throw invalid("Supply timeout or idleTimeout.");
+  return body;
+}
+
+export function mismatch(info, body) {
+  if (body.env !== undefined) {
+    const keys = Object.keys(body.env);
+    if (!names(info.env_names) || !keys.every(key => info.env_names.includes(key)) ||
+        (!body.from_snapshot && keys.length !== info.env_names.length)) return "env_names";
+  }
+  if (body.labels !== undefined) {
+    const tags = info.labels;
+    if (!tags || typeof tags !== "object" || Array.isArray(tags) ||
+        Object.keys(tags).length !== Object.keys(body.labels).length ||
+        Object.entries(body.labels).some(([k, v]) => !Object.hasOwn(tags, k) || tags[k] !== v)) return "labels";
+  }
+  if (body.timeout !== undefined && (body.timeout === null ? info.expires_at !== null : !expires(info))) return "timeout";
+  if (body.idle_timeout !== undefined && body.idle_timeout !== info.idle_timeout) return "idleTimeout";
+  // Older servers with no network support omit this field.
+  if (body.internet !== undefined && body.internet !== info.internet &&
+      !(body.internet === false && info.internet === undefined)) return "internet";
+}
+
+// For a create, the caller checks the ID. A fork also needs a confirmed source before cleanup.
+export async function confirm(transport, info, body, fork) {
+  if (fork && (info.id !== fork.id || fork.id === fork.source || info.forked_from !== fork.source)) {
+    throw new GaaraError("server_error", "Couldn't confirm the copy in sandbox " + fork.id +
+      ". It was kept and may cost money. Check client.list() before trying again.");
+  }
+  const field = fork && body.internet !== undefined && info.internet !== body.internet
+    ? "internet" : mismatch(info, body);
+  if (!field) return;
+  let deleted = false;
+  try {
+    const receipt = await transport.request("DELETE", "/" + encodeURIComponent(info.id));
+    deleted = receipt.ok === true || receipt.deleted === true;
+  } catch { /* Report the original mismatch and the need for manual cleanup. */ }
+  const target = fork ? "Sandbox " + fork.id : "The sandbox";
+  throw new GaaraError("server_error", "The server didn't confirm " + field + ". " + (deleted
+    ? "The new sandbox was deleted."
+    : "Deletion could not be confirmed. " + target + " may cost money. Check client.list() and call sandbox.delete()."));
+}

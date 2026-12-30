@@ -1,0 +1,243 @@
+# Gaara for JavaScript and TypeScript
+
+Run commands and work with files in a [Gaara](https://gaara.sh) sandbox.
+Requires Node.js 20 or newer. TypeScript declarations are included.
+
+```sh
+npm install gaara-sh
+```
+
+Create an API key in the [Gaara dashboard](https://app.gaara.sh) and set
+`GAARA_API_KEY` in your environment. Keep the key out of your code.
+
+## Run a command
+
+If a busy server asks you to retry within 20 seconds, the SDK retries sandbox creation and copies for up to one minute or until your request deadline, whichever comes first.
+
+Save any one example as `example.mjs` and run `node example.mjs`. A running
+sandbox costs credit. Pausing preserves files. Deleting a sandbox removes its files.
+
+```js
+import { Gaara, GaaraError } from "gaara-sh";
+
+const box = await new Gaara().create();
+try {
+  await box.files.write("note.txt", "hello from Gaara");
+  console.log(await box.files.read("note.txt"));
+  process.stdout.write((await box.run(["wc", "-c", "note.txt"])).stdout);
+  await box.pause();
+} catch (error) {
+  if (error instanceof GaaraError) console.error(error.code, error.message);
+  throw error;
+} finally { await box.delete(); }
+```
+
+For SDK errors, check `error.code`. If creation fails and `error.sandbox_id`
+is set, use that ID to check the sandbox. If the reply was lost, check the
+dashboard before retrying. A command that exits with a nonzero status returns
+its exit code in the result.
+
+## Stream a longer command
+
+If start raises not_supported, use run for commands of up to 30 seconds.
+
+```js
+import { Gaara } from "gaara-sh";
+const box = await new Gaara().create();
+try {
+  const job = await box.commands.start("echo first && sleep 1 && echo second");
+  for await (const chunk of job) {
+    process.stdout.write(chunk.stdout);
+    process.stderr.write(chunk.stderr);
+  }
+  console.log("Exit code", (await job.wait()).exit_code);
+} finally {
+  await box.delete();
+}
+```
+
+## Input and terminal
+
+Use a terminal for interactive programs. For a pipe, start the command with
+`{ stdin: true }` and call `await job.closeInput()` after the last write.
+
+```js
+import { Gaara } from "gaara-sh";
+
+const box = await new Gaara().create();
+try {
+  const command = 'read -r name && echo "Hello, $name"';
+  const job = await box.commands.start(command, { pty: { cols: 80, rows: 24 } });
+  await job.resize(100, 30);
+  await job.write("Ada\n");
+  for await (const chunk of job) process.stdout.write(chunk.stdout);
+} finally {
+  await box.delete();
+}
+```
+
+## Files and folders
+
+```js
+import { Gaara } from "gaara-sh";
+
+const box = await new Gaara().create();
+try {
+  await box.files.mkdir("notes");
+  await box.files.write("notes/first.txt", "hello");
+  await box.files.move("notes/first.txt", "notes/intro.txt");
+  for (const entry of await box.files.list("notes")) console.log(entry.name, entry.size);
+} finally {
+  await box.delete();
+}
+```
+
+## Environment variables
+
+Set a variable for the sandbox, then override it for one command.
+
+```js
+import { Gaara } from "gaara-sh";
+
+const box = await new Gaara().create({ env: { COLOR: "blue" } });
+try {
+  process.stdout.write((await box.run("printenv COLOR", { env: { COLOR: "red" } })).stdout);
+  process.stdout.write((await box.run("printenv COLOR")).stdout);
+  await box.setEnv({ unset: ["COLOR"] });
+} finally {
+  await box.delete();
+}
+```
+
+## Labels
+
+Setting labels replaces the entire set. Keep secrets out of labels.
+
+```js
+import { Gaara } from "gaara-sh";
+
+const client = new Gaara();
+const box = await client.create({ labels: { task: "build" } });
+try {
+  await box.setLabels({ task: "test" });
+  const matches = await client.list({ labels: { task: "test" } });
+  for (const match of matches) console.log(match.id);
+} finally {
+  await box.delete();
+}
+```
+
+## Time limits
+
+Limits are in seconds. The sandbox is deleted when the first limit expires.
+
+```js
+import { Gaara } from "gaara-sh";
+
+const box = await new Gaara().create({ timeout: 600, idleTimeout: 120 });
+try {
+  await box.setLifetime({ timeout: 900 });
+  console.log(box.expiresAt);
+} finally {
+  await box.delete();
+}
+```
+
+## Snapshots and copies
+
+A copy contains all files, including saved conversations from Codex and Claude Code, and starts signed out.
+Environment variables are copied too. Check for passwords and keys before copying.
+
+```js
+import { Gaara } from "gaara-sh";
+
+const client = new Gaara();
+const box = await client.create();
+try {
+  const saved = await box.snapshot();
+  try {
+    const copy = await client.create({ fromSnapshot: saved.id });
+    try { console.log(saved.internet, copy.id); }
+    finally { await copy.delete(); }
+  } finally { await saved.delete(); }
+} finally { await box.delete(); }
+```
+
+To copy a sandbox directly, use `fork()`. Omit `internet` to inherit the source setting.
+
+```js
+import { Gaara } from "gaara-sh";
+
+const box = await new Gaara().create();
+try {
+  const copy = await box.fork({ internet: false });
+  try { console.log(copy.id); }
+  finally { await copy.delete(); }
+} finally {
+  await box.delete();
+}
+```
+
+## CPU sandboxes
+
+```js
+import { Client } from "gaara-sh/cpu";
+
+const box = await new Client().create();
+try {
+  const result = await box.process.executeCommand("echo hello");
+  console.log(result.result);
+} finally {
+  await box.delete();
+}
+```
+
+`target` and `autoArchiveInterval` have no effect and give a warning. Gaara chooses the location.
+
+By default, a positive `autoStopInterval` pauses the sandbox after that many idle minutes. Calling `stop()` on an ephemeral sandbox you created with this client deletes it.
+
+For a private Git repository, use an HTTPS URL and pass a username and a password or token. Gaara passes the token to that git command as an environment variable. Use a token with access to only this repository and a short expiry date.
+
+The CPU client does not support custom images, volumes, resizing, preview links, SSH tokens or snapshots with memory. Calls that request a memory snapshot throw `GaaraSandboxError` with the code `not_supported`. A custom image name fails validation.
+
+## Workspaces and environments
+
+An API key belongs to one workspace. If your workspace has several
+environments, choose one by its name:
+
+```js
+import { Gaara } from "gaara-sh";
+
+const client = new Gaara({ environment: "dev" });
+for (const box of await client.list()) console.log(box.id);
+```
+
+Without the option, the client uses `GAARA_ENVIRONMENT`. Without both, its
+lists show the whole workspace, and new sandboxes go to the default
+environment. A sandbox ID works in every environment you can see.
+
+The error `environment_not_found` means that the workspace has no environment
+with this name. If you choose one but environments aren't available for your
+account yet, every call ends with `not_supported`.
+
+## Changes in 0.2.3
+
+- Choose an environment of your workspace. See
+  [Workspaces and environments](#workspaces-and-environments).
+- If an API key isn't allowed to do something, the error has the code
+  `key_no_right` and says so.
+
+## Changes in 0.2.2
+
+No changes for JavaScript.
+
+## Changes in 0.2.1
+
+- Downloads of large files are several times faster, also as root. Uploads of large files are a little faster.
+- A single file can now be larger than 500 MB, as long as the VM has room.
+- Ctrl-C during a copy no longer leaves a temporary folder in the VM or a partial file on your computer.
+- In Python, a file that changes while it is being uploaded now ends the upload with an error.
+- In JavaScript, a copy that you stop with Ctrl-C now ends with the new error code `interrupted`.
+- Nothing in your code has to change.
+
+[Documentation](https://docs.gaara.sh)
