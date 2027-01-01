@@ -47,6 +47,9 @@ def exercise():
         error("invalid_request", fn, *args)
     error("invalid_request", desktop.screenshot, max_width=0)
     error("invalid_request", desktop.screenshot, format="gif")
+    error("invalid_request", desktop.type, "x", after={"quality": 5})
+    error("invalid_request", desktop.key, "ctrl+k", after=["max_width"])
+    error("invalid_request", desktop.click, first, 3, 2, after={"format": "gif"})
     for code in ["invalid_request", "desktop_busy", "server_error", "server_unreachable", "server_error", "timeout"]:
         error(code, desktop.type, private, lost=code in ("server_error", "server_unreachable"))
     error("server_error", desktop.screenshot)

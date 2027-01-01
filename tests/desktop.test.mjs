@@ -43,7 +43,9 @@ async function exercise() {
   for (const bad of [desktop.click(undefined, 1, 1), desktop.click({ ...first }, 1, 1),
     desktop.click(second, 2, 1), desktop.move(first, -1, 0), desktop.drag(first, [0, 1], [4, 2]),
     desktop.scroll(first, 0, 0, 1.1, 0), desktop.type("x".repeat(10001)), desktop.open_url("file:///a"),
-    desktop.screenshot({ max_width: 0 }), desktop.screenshot({ format: "gif" })]) await error(bad, "invalid_request");
+    desktop.screenshot({ max_width: 0 }), desktop.screenshot({ format: "gif" }),
+    desktop.type("x", { quality: 5 }), desktop.key("ctrl+k", null), desktop.click(first, 3, 2, "left", []),
+    desktop.screenshot(null)]) await error(bad, "invalid_request");
   for (const code of ["invalid_request", "desktop_busy", "server_error", "server_unreachable", "server_error", "timeout"]) {
     await error(desktop.type(privateText), code, code === "server_error" || code === "server_unreachable");
   }

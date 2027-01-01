@@ -28,7 +28,14 @@ def _positive(n):
     return type(n) is int and 0 < n < 2**53
 
 
-def _settings(format="png", max_width=1280, max_height=720):
+def _settings(options=None):
+    if options is None:
+        options = {}
+    if not isinstance(options, dict) or any(key not in ("format", "max_width", "max_height") for key in options):
+        raise _invalid()
+    format = options.get("format", "png")
+    max_width = options.get("max_width", 1280)
+    max_height = options.get("max_height", 720)
     if format not in ("png", "jpeg") or not _positive(max_width) or not _positive(max_height):
         raise _invalid()
     return dict(format=format, max_width=max_width, max_height=max_height)
@@ -77,7 +84,7 @@ class Desktop:
 
     def _send(self, body, after=None):
         if after is not None:
-            body["picture"] = _settings(**after)
+            body["picture"] = _settings(after)
         deadline = time.monotonic() + 60
         features = (self._config(deadline) or {}).get("features")
         if not isinstance(features, list) or "desktop" not in features:
@@ -124,7 +131,8 @@ class Desktop:
         return result
 
     def screenshot(self, *, format="png", max_width=1280, max_height=720) -> Picture:
-        return self._send(dict(action="screenshot", **_settings(format, max_width, max_height)))
+        picture = _settings(dict(format=format, max_width=max_width, max_height=max_height))
+        return self._send(dict(action="screenshot", **picture))
 
     def _pointer(self, action, picture, after, **args):
         if not isinstance(picture, Picture) or picture not in self._pictures:
