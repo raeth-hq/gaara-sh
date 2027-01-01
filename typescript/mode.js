@@ -1,16 +1,21 @@
 import { GaaraError } from "./index.js";
 
-const modes = ["instant", "standby", "always-on"];
-const [, standby, always] = modes;
+const modes = ["standby", "always-on"];
+const [standby, always] = modes;
+const instant = "instant"; // No longer offered. A sandbox made before can still have it.
 const min = 1, max = 1440, defaultIdle = 5;
 const minutes = n => Number.isInteger(n) && n >= min && n <= max;
 const unsupported = () => new GaaraError("not_supported", "This server doesn't support that pause mode.");
 
 export function setting(mode, idleMinutes) {
   if (mode === "always") mode = always;
-  if (!modes.includes(mode)) throw new GaaraError("invalid_request", "Choose a mode: " + modes.join(", ") + ".");
+  if (![instant, ...modes].includes(mode)) throw new GaaraError("invalid_request", "Choose a mode: " + modes.join(" or ") + ".");
   if (idleMinutes !== undefined && (mode !== standby || !minutes(idleMinutes))) {
     throw new GaaraError("invalid_request", `Only ${standby} accepts idleMinutes, a whole number from ${min} to ${max}.`);
+  }
+  if (mode === instant) {
+    process.emitWarning(`Instant is no longer available. Your sandbox uses Standby and pauses after ${defaultIdle} quiet minutes.`);
+    mode = standby;
   }
   return mode === standby ? { mode, idle_minutes: idleMinutes ?? defaultIdle } : { mode };
 }
@@ -24,7 +29,7 @@ export async function available(transport, asked, config) {
 }
 
 function label(box) {
-  if (!modes.includes(box?.mode)) return;
+  if (![instant, ...modes].includes(box?.mode)) return;
   if (box.mode !== standby) return box.mode;
   if (minutes(box.idle_minutes)) return `${standby} (${box.idle_minutes} min)`;
 }

@@ -23,6 +23,7 @@ const calls = {
   run_root: async name => (await box(name)).run("id", { root: true }),
   start: async name => (await box(name)).commands.start("id"),
   start_env: async name => (await box(name)).commands.start("id", { env }),
+  start_input: async name => (await box(name)).commands.start("id", { stdin: true, env }),
   read: async name => read(await (await box(name)).commands.start("id")),
   attach: async name => read((await box(name)).commands.attach("job.1")),
   write: async name => (await (await box(name)).commands.start("id", { stdin: true })).write("x"),

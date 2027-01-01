@@ -1,5 +1,5 @@
 import { Gaara, GaaraError } from "./index.js";
-import { operationDeadline } from "./create-options.js";
+import { accountConfig, feature, operationDeadline, scripts, stillStarting, told } from "./create-options.js";
 import { inspect, isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -19,6 +19,7 @@ export class GaaraSandboxError extends GaaraError {
 export class GaaraNotFoundError extends GaaraSandboxError {}
 export class GaaraAuthenticationError extends GaaraSandboxError {}
 export class GaaraForbiddenError extends GaaraSandboxError {}
+export class GaaraPlanRequiredError extends GaaraForbiddenError {}
 export class GaaraRateLimitError extends GaaraSandboxError {}
 export class GaaraConflictError extends GaaraSandboxError {}
 export class GaaraBadRequestError extends GaaraSandboxError {}
@@ -50,7 +51,7 @@ register("command_not_found", GaaraProcessNotFoundError, 404, "The command was n
 register("name_taken already_exists", GaaraConflictError, 409, "The requested name is already in use.");
 register("not_empty", GaaraConflictError, 409, "The directory is not empty.");
 register("sandbox_busy desktop_busy", GaaraConflictError, 409, "The sandbox is busy.");
-register("sandbox_stopped sandbox_queued queue_abandoned", GaaraConflictError, 409, "The sandbox is not running.");
+register("sandbox_stopped sandbox_ended sandbox_queued queue_abandoned", GaaraConflictError, 409, "The sandbox is not running.");
 register("capacity no_room no_capacity small_available", GaaraServiceUnavailableError, 503, "There is no available capacity for this sandbox.");
 register("not_ready desktop_starting", GaaraServiceUnavailableError, 503, "The sandbox is not ready yet.");
 register("server_busy creates_paused", GaaraServiceUnavailableError, 503, "Gaara is temporarily unavailable.");
@@ -58,7 +59,8 @@ register("network_unverified", GaaraServiceUnavailableError, 503, "Internet acce
 register("sandbox_failed server_error", GaaraInternalServerError, 500, "The sandbox could not run the command.");
 register("server_unreachable", GaaraConnectionError, undefined, "Could not reach the Gaara server.");
 register("queue_timeout timeout", GaaraTimeoutError, undefined, "The command request timed out.");
-register("too_many_requests rate_limited state_change_limit", GaaraRateLimitError, 429, "Too many requests. Try again later.");
+register("plan_required", GaaraPlanRequiredError, 402, "You need a plan to start a sandbox.");
+register("start_limit too_many_requests rate_limited state_change_limit", GaaraRateLimitError, 429, "Too many requests. Try again later.");
 register("traffic_limit", GaaraRateLimitError, 429, "The account traffic limit was reached.");
 register("command_record_limit", GaaraRateLimitError, 429, "The sandbox command limit was reached.");
 register("stored_limit", GaaraForbiddenError, 403, "The account storage limit was reached.");
@@ -97,14 +99,18 @@ function translated(e, sensitive = false) {
   // Don't repeat what the server said, and don't claim that a command never ran.
   const words = e.command_id && !["output_lost", "command_not_found", "output_expired"].includes(e.code)
     ? errors.get("outcome_unknown").safe : safe ?? "Gaara refused the command or environment.";
-  const message = sensitive && e.message !== old ? words : e.message;
+  const message = sensitive && e.message !== old && !e[told] ? words : e.message;
   const error = new ErrorClass(message, status, e.code);
   error.sandbox_id = e.sandbox_id;
   error.command_id = e.command_id;
   error.retry_after = e.retry_after;
+  error.reason = e.reason;
+  error.window = e.window;
+  error.limit = e.limit;
   if (e.sandbox_id && !message.includes(e.sandbox_id)) {
     error.message += e.message.includes("The new sandbox was deleted.")
       ? " Deleted sandbox ID " + e.sandbox_id + "."
+      : e.message === stillStarting ? " Its ID is " + e.sandbox_id + "."
       : " Sandbox " + e.sandbox_id + " may still exist and cost money. Check client.list().";
   }
   return error;
@@ -218,10 +224,11 @@ async function createMetadata(api, p, language) {
 function capacities(config) {
   const sizes = new Map();
   for (const s of config.sizes ?? []) {
-    if (!s || !s.size || ![s.vcpu, s.memory_mb].every(n => Number.isInteger(n) && n > 0)) continue;
-    const disk = s.disk_gb ?? ({ small: 40, default: 50 })[s.size];
+    if (!s || s.fits === false || !s.size || ![s.vcpu, s.memory_mb].every(n => Number.isInteger(n) && n > 0)) continue;
+    // Only for choosing and showing: these sizes have at least this disk, also where the service doesn't say it.
+    const disk = s.disk_gb ?? ({ small: 25, default: 50 })[s.size];
     if (disk != null && (!Number.isInteger(disk) || disk < 1)) continue;
-    sizes.set(s.size, { size: s.size, cpu: s.vcpu, memory: s.memory_mb / 1024, disk });
+    sizes.set(s.size, { size: s.size, cpu: s.vcpu, memory: s.memory_mb / 1024, disk, stated: s.disk_gb });
   }
   return sizes;
 }
@@ -238,6 +245,13 @@ function select(sizes, request) {
     .sort((a, b) => a.cpu - b.cpu || a.memory - b.memory || (a.disk ?? Infinity) - (b.disk ?? Infinity));
   check(size, "No offered CPU size fits the requested resources.");
   return size;
+}
+// Whether the new sandbox has what its size promises. A bigger disk is fine.
+function confirms(raw, size, disk) {
+  if (!size || raw.size !== size.size) return false;
+  const { vcpu, memory_mb, disk_gb } = raw.info;
+  return [[vcpu, size.cpu], [memory_mb, size.memory * 1024]].every(([have, want]) => have == null || have === want) &&
+    (disk_gb == null || !disk || Number.isInteger(disk_gb) && disk_gb >= disk);
 }
 function mode(stop) {
   check(Number.isInteger(stop) && stop >= 0 && stop <= 1440, "autoStopInterval must be 0 to 1440 minutes.");
@@ -314,6 +328,14 @@ function sameNetwork(source, copy) {
   return isDeepStrictEqual(new Set(entries[0]), new Set(entries[1]));
 }
 
+// autoStopInterval is the pause. Without a limit of their own these sandboxes run on.
+// An account that can't turn auto-stop off gets the longest time that it can have.
+function autoStop(config) {
+  const most = config.auto_stop?.most_seconds;
+  if (most === null || Number.isSafeInteger(most) && most >= 60) return most;
+  return null;
+}
+
 function copyLimits(source) {
   const options = {};
   if (source.idleTimeout != null) options.idleTimeout = source.idleTimeout;
@@ -352,8 +374,8 @@ export class Client {
   toJSON() { return {}; }
   [inspect.custom]() { return "Client {}"; }
   async [Symbol.asyncDispose]() {}
-  async _config() {
-    const config = await call(() => this._api.config());
+  async _config(own) {
+    const config = await call(() => own ? this._api[accountConfig]() : this._api.config());
     this._sizes = capacities(config);
     return config;
   }
@@ -383,18 +405,24 @@ export class Client {
       check(typeof p.networkBlockAll === "boolean", "networkBlockAll must be a boolean.");
       settings.internet = !p.networkBlockAll;
     }
-    await this._config();
-    let expected;
+    const config = await this._config(true);
+    // Without cpu, memory or disk, the service gives the account's own size.
+    const asked = ["cpu", "memory", "disk"].some(k => p.resources?.[k] != null);
+    let copied;
     if (p.snapshot != null) {
       check(p.image == null, "Choose either a snapshot or an image.");
       const snap = await this.snapshot.get(p.snapshot);
       const capacity = this._sizes.get(snap.size);
       if (!capacity) fail("the snapshot's CPU size");
-      expected = { ...capacity, disk: snap.diskGb };
-      check(fits(expected, p.resources), "The requested resources exceed the snapshot size.");
+      copied = { ...capacity, disk: snap.diskGb };
+      check(fits(copied, p.resources), "The requested resources exceed the snapshot size.");
       settings.fromSnapshot = snap.id;
-    } else expected = select(this._sizes, p.resources);
-    settings.size = expected.size;
+      settings.size = snap.size;
+    } else {
+      const { size } = select(this._sizes, p.resources);
+      if (asked) settings.size = size;
+    }
+    settings.autoStop = autoStop(config);
     settings[operationDeadline] = end;
     if (signal) settings.signal = signal;
     Object.assign(settings, await createMetadata(this._api, p, language));
@@ -402,7 +430,7 @@ export class Client {
     let raw;
     try { raw = await call(() => this._api.create(settings), !!settings.env); }
     catch (err) {
-      if (err instanceof GaaraTimeoutError && !(settings.fromSnapshot && err.sandbox_id)) {
+      if (err instanceof GaaraTimeoutError && !(settings.fromSnapshot && err.sandbox_id) && !err.message.startsWith(stillStarting)) {
         err.message = "Create timed out (" + (err.sandbox_id ?? "no ID returned") +
           (settings.name ? ", requested name " + settings.name : "") + "). Check client.list() before retrying. Charges may apply.";
       }
@@ -411,13 +439,10 @@ export class Client {
     }
     const offlineRestore = settings.fromSnapshot && settings.internet === false;
     if (offlineRestore && raw.internet !== false) return discard(raw, "disabled internet");
-    if (raw.size !== expected.size ||
-        [["vcpu", expected.cpu], ["memory_mb", expected.memory * 1024], ["disk_gb", expected.disk]]
-          .some(([k, v]) => {
-            const have = raw.info[k];
-            if (v == null || have == null) return false;
-            return !Number.isInteger(have) || (settings.fromSnapshot && k === "disk_gb" ? have < v : have !== v);
-          })) return discard(raw, "the CPU size");
+    const size = this._sizes.get(settings.size ?? raw.size);
+    // A copy has the disk of its snapshot, whatever a new sandbox of this size gets.
+    const disk = copied ? copied.disk : Math.max(size?.stated ?? 0, p.resources?.disk ?? 0);
+    if (!confirms(raw, size, disk)) return discard(raw, "the CPU size");
     if (settings.env || settings.labels) {
       let fetched;
       try { fetched = await this._api.get(raw.id); } catch { return discard(raw, "sandbox metadata"); }
@@ -517,14 +542,16 @@ export class Sandbox {
     params.signal?.throwIfAborted();
     const end = Math.min(deadline(timeout), deadline(this._client._requestTimeout));
     const api = this._client._api;
-    if (!await supports(api, "fork")) fail("fork on this server");
-    const labels = await supports(api, "labels");
+    const config = await call(() => api[accountConfig]());
+    if (!feature(config, "fork")) fail("fork on this server");
+    const labels = feature(config, "labels");
     const source = await call(() => api.get(this.id));
     check(source.id === this.id, "Unexpected fork source.");
     const { language } = new Sandbox(this._client, source);
     const internet = source.internet === true;
     // Let the app inherit restrictions. An explicit true would open all destinations.
     const options = copyLimits(source);
+    options.autoStop = autoStop(config);
     options[operationDeadline] = end;
     if (params.signal) options.signal = params.signal;
     if (params.name !== undefined) options.name = params.name;
@@ -590,7 +617,10 @@ export class Sandbox {
   async waitUntilStopped(timeout = 60) { await this._wait("stopped", deadline(timeout)); }
   async start(timeout = 60) {
     const end = deadline(timeout);
-    await call(() => this._box.wake());
+    await call(() => this._box.wake().catch(cause => {
+      if (cause.code !== "sandbox_stopped") throw cause;
+      return this._box.start();
+    }));
     await this._wait("started", end);
     if (this._box.idleTimeout && (await this.process._run(["true"], 30)).exitCode) {
       throw new GaaraSandboxError("Could not reset the idle timer after wake.");
@@ -684,6 +714,7 @@ for (const method of ["createSshAccess", "validateSshAccess", "revokeSshAccess",
   Sandbox.prototype[method] = async () => fail(method);
 }
 
+const loginShell = 'for s in zsh bash sh; do if command -v "$s" >/dev/null; then exec "$s" -c "$1"; fi; done';
 const sessionShell = "\nreadonly _gs_dir=\"$1\"\nif [ \"$2\" = first ]; then\n    /bin/mkdir -m 700 -- \"$_gs_dir\" || exit 125\nfi\n_gs_names=$(compgen -e)\nfor _gs_name in $_gs_names; do\n    printf -v \"_gs_initial_$_gs_name\" '%s' \"${!_gs_name}\"\ndone\nif [ \"$2\" != first ]; then\n    source \"$_gs_dir/state\" || exit 125\nfi\n_gs_save() {\n    umask 077\n    {\n        printf 'cd -- %q || exit 125\\n' \"$PWD\"\n        for _gs_name in $(compgen -e); do\n            case $_gs_name in PWD|OLDPWD|SHLVL|_) continue;; esac\n            _gs_before=\"_gs_initial_$_gs_name\"\n            if [[ -z ${!_gs_before+x} || ${!_gs_before} != \"${!_gs_name}\" ]]; then\n                printf 'export %s=%q\\n' \"$_gs_name\" \"${!_gs_name}\"\n            fi\n        done\n        for _gs_name in $_gs_names; do\n            if [[ -z ${!_gs_name+x} ]]; then printf 'unset %s\\n' \"$_gs_name\"; fi\n        done\n    } > \"$_gs_dir/next\" && /bin/mv -f -- \"$_gs_dir/next\" \"$_gs_dir/state\"\n}\ntrap _gs_save EXIT\n_gs_command=$3\nshift 3\neval -- \"$_gs_command\"\n";
 function checked(status) {
   if (status.timed_out || status.end_reason === "time_limit") throw new GaaraProcessExecutionTimeoutError("Command timed out.");
@@ -843,8 +874,7 @@ export class Process {
     return { exitCode, result: stdout, stderr, artifacts: { stdout, get charts() { fail("chart metadata"); } } };
   }
   async executeCommand(command, cwd, env, timeout) {
-    return this._run(["sh", "-c", 'for s in zsh bash sh; do if command -v "$s" >/dev/null; then exec "$s" -c "$1"; fi; done',
-      "shell", command], timeout, cwd, env);
+    return this._run(["sh", "-c", loginShell, "shell", command], timeout, cwd, env);
   }
   async codeRun(code, params = {}, timeout) {
     fields(params, ["argv", "env"]);
@@ -1134,6 +1164,7 @@ const gitHelper = 'credential.helper=!f() { [ "$1" = get ] || return 0; p= h=; '
   'case "$line" in protocol=*) p=${line#protocol=} ;; host=*) h=${line#host=} ;; esac; done; ' +
   'if [ "$p" = https ] && [ "$h" = "$CPU_GIT_HOST" ]; then ' +
   "printf 'username=%s\\npassword=%s\\n' \"$CPU_GIT_USER\" \"$CPU_GIT_PASSWORD\"; fi; }; f";
+scripts.add(loginShell).add(gitHelper);
 
 function diagnostic(text, env) {
   if (env) {

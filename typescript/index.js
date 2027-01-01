@@ -12,7 +12,8 @@ import { inspect } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const maxFile = 8 * 1024 ** 2;
-const client = { "Gaara-Client": "typescript" };
+// Gaara-Knows says what this version understands, so the service can answer in the same words.
+const client = { "Gaara-Client": "typescript", "Gaara-Knows": "two-modes" };
 const reasons = new Map([
   ["sandbox_queued", "This new sandbox is still in line. Use delete() to leave the line."],
   ["environment_not_found", "This environment doesn't exist in the workspace of your API key."],
@@ -30,11 +31,19 @@ const reasons = new Map([
     "Write it to a file and download the file."],
   ["outcome_unknown", "The command may have run, but its result is unknown. Check the sandbox before you run it again."],
 ]);
+// A sandbox that stopped by itself keeps its files and can go on.
+const stopped = {
+  sandbox_stopped: "This sandbox is stopped. Its files are kept. Start it again with start().",
+  outcome_unknown: "The sandbox stopped while the command ran. Start it again, then check before you run the command again.",
+};
 const noOutputYet = "The command ran or may still be running, but its output isn't available yet.";
 const fallback = new Map([
+  ["plan_required", "You need a plan to start a sandbox."],
+  ["start_limit", "The account has reached its start limit."],
   ["name_taken", "A sandbox with this name already exists. Choose another name."],
   ["capacity", "All machines are busy right now. Try again in a minute."],
   ["spending_limit", "You've reached your spending limit. Change it in the dashboard."],
+  ["sandbox_ended", "This sandbox has reached its end. It can't be started again."],
 ]);
 const known = new Set([
   ...fallback.keys(),
@@ -46,7 +55,7 @@ const known = new Set([
   "desktop_starting", "desktop_busy", "picture_too_large", "not_supported", "command_not_found",
   "invalid_request", "output_expired", "server_unreachable", "server_error", "small_available", "is_directory", "not_directory",
 ]);
-const transient = new Set(["sandbox_busy", "not_ready", "too_many_requests", "rate_limited", "network_unverified"]);
+const transient = new Set(["start_limit", "sandbox_busy", "not_ready", "too_many_requests", "rate_limited", "network_unverified"]);
 
 export class GaaraError extends Error {
   constructor(code, message, retry_after = null, limit = null, retry_after_ms = null) {
@@ -56,6 +65,8 @@ export class GaaraError extends Error {
     this.retry_after = retry_after;
     this.limit = limit;
     this.retry_after_ms = retry_after_ms;
+    this.reason = null;
+    this.window = null;
     this.sandbox_id = null;
     // Set when the error is about a command that ran, may have run or may still be running.
     this.command_id = null;
@@ -96,15 +107,32 @@ async function supportsReplay(base, deadline) {
   }
 }
 
-function responseError(data, header, key) {
+// A refused command or variable must not come back in a message. Our own field names and scripts don't count.
+function repeats(text, body = {}) {
+  const given = JSON.stringify(Object.values(body).flat().filter(value => !creation.scripts.has(value)));
+  return [/\s+/, /[^\p{L}\p{N}_]+/u].flatMap(gap => String(text).split(gap))
+    .map(word => word.replace(/^[^\p{L}\p{N}_]+|[^\p{L}\p{N}_]+$/gu, ""))
+    .some(word => word.length > 3 && given.includes(JSON.stringify(word).slice(1, -1)));
+}
+
+const startLimit = data => data?.code === "start_limit" || data?.code === "too_many_requests" && data.reason === "start_limit";
+
+function responseError(data, header, key, own) {
   const code = data?.code;
   let detail = data?.error;
   const command = validID(data?.command_id) && !data.command_id.includes(key) ? data.command_id : null;
-  if (!known.has(code) || fallback.has(code)) {
+  let told = false;
+  const limited = startLimit(data);
+  const words = fallback.get(limited ? "start_limit" : code);
+  if (!known.has(code) || words || own) {
     const text = typeof detail === "string" ? detail.trim() : "";
     const safe = key && text && text.length < 400 && !text.includes(key) &&
       !/\bHTTP\b|^\d{3}\b|[{}\p{C}\p{Zl}\p{Zp}]|\b\w+_\w+\b/iu.test(text);
-    if (fallback.has(code)) detail = safe ? text : fallback.get(code);
+    if (own) {
+      told = !!safe;
+      detail = safe ? text : words;
+    }
+    else if (words) detail = safe ? text : words;
     else if (safe && typeof code === "string" && /^[a-z][a-z0-9_]{1,39}$/.test(code) && !code.includes(key)) detail = text;
     else {
       const error = Object.assign(serverError(), { command_id: command });
@@ -113,12 +141,17 @@ function responseError(data, header, key) {
     }
   }
   const retry = Number(header ?? data.retry_after ?? NaN);
-  const message = command && code === "not_ready" ? noOutputYet : reasons.get(code) ??
+  const message = command && code === "not_ready" ? noOutputYet : (data.stop_reason && stopped[code]) ?? reasons.get(code) ??
     (typeof detail === "string" && detail && !detail.includes(key) ? detail : "Gaara could not complete the request.");
   const error = new GaaraError(data.code, message, Number.isFinite(retry) && retry >= 0 ? retry : null,
     Number.isSafeInteger(data.limit) ? data.limit : null,
     Number.isSafeInteger(data.retry_after_ms) && data.retry_after_ms >= 0 ? data.retry_after_ms : null);
   error.command_id = command;
+  if (limited) {
+    error.reason = "start_limit";
+    if (["minute", "hour", "day"].includes(data.window)) error.window = data.window;
+  }
+  if (told) Object.defineProperty(error, creation.told, { value: true });
   // A new refusal can share a name with a local failure such as timeout.
   if (!known.has(code)) error.retryable = false;
   if (data.code === "snapshot_limit") {
@@ -253,6 +286,7 @@ class Transport {
     const liveCommand = command && !path.endsWith("/exec");
     // These features guarantee create replay with the original key.
     // Callers supplying a key own their retry loop.
+    const making = create && (!path || path.endsWith("/fork"));
     const guardedCreate = create && !createKey && (creation.timed(body) || !!body.env || !!body.labels);
     let retries = 0, safe = method === "GET" || guardedCreate;
     sensitive ||= !!(path.endsWith("/env") || body?.env);
@@ -309,14 +343,17 @@ class Transport {
             !/[\p{C}\p{Zl}\p{Zp}]/u.test(reason) && !reason.includes(this.#key);
           throw new GaaraError("not_supported", safe ? reason : "This server doesn't support that pause mode.");
         }
+        // The service's own sentence about an order says when to try again, or why this time can't be chosen.
+        const own = making && (data.code === "server_busy" || data.code === "plan_required" || startLimit(data) ||
+          sensitive && data.code === "invalid_request" && ![undefined, "default"].includes(body?.auto_stop));
         if (!replay || config || sensitive) {
-          delete data.error;
+          if (!own || repeats(data.error, body)) delete data.error;
           if (typeof data.limit === "string") delete data.limit;
         }
         const header = res.headers.get("retry-after");
-        error = responseError(data, header, this.#key);
+        error = responseError(data, header, this.#key, own);
         // Only an explicit busy refusal is safe even without replay support.
-        busy = create && (!path || path.endsWith("/fork")) && [429, 503].includes(res.status) &&
+        busy = making && [429, 503].includes(res.status) &&
           error.code === "server_busy" && /^[0-9]+(?:\.[0-9]+)?$/.test(header ?? "") &&
           error.retry_after !== null && error.retry_after <= 20;
         if (liveCommand && data.code === "server_error") error.retryable = true;
@@ -375,7 +412,8 @@ class Transport {
     while (["starting", "waking"].includes(box.state)) {
       if (performance.now() + 1000 >= deadline) throw timedOut();
       await sleep(1000);
-      box = await this.request("GET", route(id), { deadline, sensitive: !!settings?.env });
+      box = await this.request("GET", route(id),
+        { deadline: Math.min(deadline, performance.now() + 60000), sensitive: !!settings?.env });
       if (verify) await verify(box);
       if (box.id !== id) throw serverError();
       if (settings) await creation.confirm(this, box, settings);
@@ -396,6 +434,8 @@ export class Gaara {
   }
 
   config() { return this.#transport.config(); }
+  // With the key, so that the sizes, their disks and what the account gets without a size are its own.
+  [creation.accountConfig]() { return this.#transport.request("GET", "/api/config", { config: "create", maxJson: 65536 }); }
 
   async supports(word) {
     return creation.feature(await this.#transport.request("GET", "/api/config", { config: "create" }), word);
@@ -405,7 +445,8 @@ export class Gaara {
    * and keys. The copy starts signed out of known logins.
    * Omit internet to use the snapshot's saved setting. If unknown, internet access is off.
    * Labels and time limits are not inherited. The new sandbox costs the usual rate.
-   * With gaaraSignIn: false, the gaara command inside the new sandbox isn't signed in. */
+   * With gaaraSignIn: false, the gaara command inside the new sandbox isn't signed in.
+   * autoStop is a number of seconds. Then the sandbox stops and keeps its files. null turns this off. */
   async create(name, size, options) {
     if (name && typeof name === "object" && !Array.isArray(name) && size === undefined && options === undefined) {
       ({ name, size, ...options } = name);
@@ -418,15 +459,16 @@ export class Gaara {
     }
     if (options === undefined) options = {};
     if (!options || typeof options !== "object" || Array.isArray(options) ||
-        Object.keys(options).some(k => !["mode", "idleMinutes", "timeout", "idleTimeout", "internet", "fromSnapshot", "env", "labels", "gaaraSignIn", "signal"].includes(k))) {
+        Object.keys(options).some(k => !["mode", "idleMinutes", "timeout", "idleTimeout", "internet", "fromSnapshot", "env", "labels", "gaaraSignIn", "autoStop", "signal"].includes(k))) {
       throw invalid("Check the sandbox create options.");
     }
     const { mode, idleMinutes, signal } = options;
     signal?.throwIfAborted();
-    const deadline = Math.min(performance.now() + 60000, options[creation.operationDeadline] ?? Infinity);
+    const limit = options[creation.operationDeadline] ?? Infinity;
+    const deadline = Math.min(performance.now() + 60000, limit);
     const asked = mode === undefined && idleMinutes === undefined ? undefined :
       pause.setting(mode === undefined ? "standby" : mode, idleMinutes); // Only standby has idle minutes.
-    const settings = creation.settings(options);
+    const settings = { ...creation.settings(options), ...creation.autoStop(options.autoStop) };
     if ("fromSnapshot" in options) {
       const info = await copies.restore(this.#transport, options.fromSnapshot, { name, size }, asked, settings, deadline, signal);
       return new Sandbox(this.#transport, info);
@@ -440,12 +482,13 @@ export class Gaara {
     try {
       await creation.confirm(this.#transport, data, settings);
       if (data.mode !== undefined) pause.verify(data, asked, name);
-      const info = await this.#transport.ready(data, deadline, false, settings);
+      // The order may have used up its minute. Unless the caller gave a limit, the start gets a minute of its own.
+      const end = limit < Infinity ? limit : performance.now() + 60000;
+      const info = await this.#transport.ready(data, end, false, settings);
       pause.verify(info, asked, name);
       return new Sandbox(this.#transport, info);
     } catch (error) {
-      if (error instanceof GaaraError) error.sandbox_id = data.id;
-      throw error;
+      throw creation.unusable(error, data);
     }
   }
 
@@ -532,6 +575,14 @@ export class Sandbox {
   get queuePosition() { return this.info.queue_position; }
   get stopReason() { return this.info.stop_reason; }
   get canRestart() { return this.info.can_restart; }
+  get autoStop() { return this.info.auto_stop; }
+  get runUntil() { return this.info.run_until; }
+  get pauseReason() { return this.info.pause_reason; }
+  get stopsAt() { return this.info.stops_at; }
+  get stopsIn() { return this.info.stops_in; }
+  get stoppedAt() { return this.info.stopped_at; }
+  get endsAt() { return this.info.ends_at; }
+  get endsIn() { return this.info.ends_in; }
 
   async setMode(mode, idleMinutes) {
     const asked = pause.setting(mode, idleMinutes);
@@ -625,7 +676,8 @@ export class Sandbox {
    * including passwords and keys. It starts signed out of known logins.
    * Omit internet to inherit the source setting. If unknown, internet access is off.
    * Labels and time limits are not inherited.
-   * With gaaraSignIn: false, the gaara command inside the copy isn't signed in. */
+   * With gaaraSignIn: false, the gaara command inside the copy isn't signed in.
+   * autoStop works as in create(). It is not inherited. */
   async fork(options) {
     return new Sandbox(this.#transport, await copies.fork(this.#transport, this.id, options));
   }
@@ -641,6 +693,35 @@ export class Sandbox {
     const deadline = performance.now() + 60000;
     const data = await this.#transport.request("POST", route(this.id) + "/wake", { deadline });
     if (data.id !== this.id) throw serverError();
+    this.info = await this.#transport.ready(data, deadline);
+    return this.info;
+  }
+
+  // Sends one order, and sends it again only with the same key, so that it counts once.
+  async #order(word, body, deadline, unsure) {
+    await this.#require("auto-stop");
+    const data = await copies.post(this.#transport, route(this.id) + "/" + word, body, deadline, undefined,
+      unsure + " Check client.get() before trying again.");
+    if (data.id !== this.id) throw serverError();
+    return data;
+  }
+
+  /** Adds seconds to the time until this sandbox stops. A stopped one starts again with this time and costs money.
+   * The result has extended_by, the seconds that were really added: fewer at the end of the sandbox,
+   * and 0 if it doesn't stop by itself. */
+  async extend(seconds) {
+    if (!Number.isInteger(seconds) || seconds < 60) throw invalid("Use a whole number of at least 60 seconds.");
+    const data = await this.#order("extend", { seconds }, performance.now() + 60000, "The time may have been added.");
+    // These describe the order and not the sandbox.
+    this.info = { ...data };
+    for (const key of ["extended_by", "cut_to_end", "started", "repeated", "message"]) delete this.info[key];
+    return data;
+  }
+
+  /** Starts a stopped sandbox with its own autoStop. It costs money while it runs. */
+  async start() {
+    const deadline = performance.now() + 60000;
+    const data = await this.#order("start", {}, deadline, "The sandbox may be running and costing money.");
     this.info = await this.#transport.ready(data, deadline);
     return this.info;
   }

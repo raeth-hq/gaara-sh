@@ -25,7 +25,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
 
-from .client import Gaara, GaaraError, _REASONS, _encode
+from ._create_options import feature
+from .client import _REASONS, _SCRIPTS, _STARTING, _UNSET, Gaara, GaaraError, _encode
 from .files import _MissingPath
 from .snapshots import Snapshot
 
@@ -54,6 +55,10 @@ class GaaraAuthenticationError(GaaraSandboxError):
 
 
 class GaaraForbiddenError(GaaraSandboxError):
+    pass
+
+
+class GaaraPlanRequiredError(GaaraForbiddenError):
     pass
 
 
@@ -125,6 +130,18 @@ class GaaraCommandAlreadyCompletedError(GaaraGoneError):
     pass
 
 
+def _auto_stop(config):
+    """auto_stop_interval is the pause. Without a limit of their own these sandboxes run on.
+
+    An account that can't turn auto-stop off gets the longest time that it can have.
+    """
+    limits = config.get("auto_stop")
+    most = limits.get("most_seconds", _UNSET) if isinstance(limits, dict) else _UNSET
+    if most is None or type(most) is int and most >= 60:
+        return most
+    return None
+
+
 _ERRORS = {}
 _COMMAND_ERRORS = {}
 
@@ -144,7 +161,7 @@ _register("command_not_found", GaaraProcessNotFoundError, 404, "The command was 
 _register("name_taken already_exists", GaaraConflictError, 409, "The requested name is already in use.")
 _register("not_empty", GaaraConflictError, 409, "The directory is not empty.")
 _register("sandbox_busy desktop_busy", GaaraConflictError, 409, "The sandbox is busy.")
-_register("sandbox_stopped sandbox_queued queue_abandoned", GaaraConflictError, 409, "The sandbox is not running.")
+_register("sandbox_stopped sandbox_ended sandbox_queued queue_abandoned", GaaraConflictError, 409, "The sandbox is not running.")
 _register("capacity no_room no_capacity small_available", GaaraServiceUnavailableError, 503,
           "There is no available capacity for this sandbox.")
 _register("not_ready desktop_starting", GaaraServiceUnavailableError, 503, "The sandbox is not ready yet.")
@@ -154,7 +171,8 @@ _register("network_unverified", GaaraServiceUnavailableError, 503, "Internet acc
 _register("sandbox_failed server_error", GaaraInternalServerError, 500, "The sandbox could not run the command.")
 _register("server_unreachable", GaaraConnectionError, None, "Could not reach the Gaara server.")
 _register("queue_timeout timeout", GaaraTimeoutError, None, "The command request timed out.")
-_register("too_many_requests rate_limited state_change_limit", GaaraRateLimitError, 429,
+_register("plan_required", GaaraPlanRequiredError, 402, "You need a plan to start a sandbox.")
+_register("start_limit too_many_requests rate_limited state_change_limit", GaaraRateLimitError, 429,
           "Too many requests. Try again later.")
 _register("traffic_limit", GaaraRateLimitError, 429, "The account traffic limit was reached.")
 _register("command_record_limit", GaaraRateLimitError, 429, "The sandbox command limit was reached.")
@@ -180,6 +198,8 @@ for _code in ("output_lost", "outcome_unknown"):
 
 def _safe(exc, fallback):
     """Words for a command that don't repeat what the server said, and don't claim that it never ran."""
+    if exc._told:
+        return exc.message
     if exc.command_id and exc.code not in ("output_lost", "command_not_found", "output_expired"):
         return _COMMAND_ERRORS["outcome_unknown"]
     return _COMMAND_ERRORS.get(exc.code, fallback)
@@ -212,10 +232,15 @@ def _call(fn, *args, **kwargs):
         if exc.sandbox_id and exc.sandbox_id not in message:
             if "The new sandbox was deleted." in exc.message:
                 message += f" Deleted sandbox ID {exc.sandbox_id}."
+            elif exc.message == _STARTING:
+                message += f" Its ID is {exc.sandbox_id}."
             else:
                 message += f" Sandbox {exc.sandbox_id} may still exist and cost money. Check client.list()."
         error = cls(message, status, code=exc.code)
         error.retry_after = exc.retry_after
+        error.reason = exc.reason
+        error.window = exc.window
+        error.limit = exc.limit
         error.sandbox_id = exc.sandbox_id
         error.command_id = exc.command_id
         raise error from None
@@ -457,18 +482,25 @@ def _mode(interval):
 def _capacities(config):
     sizes = {}
     for row in config.get("sizes") or ():
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or row.get("fits") is False:
             continue
         name = row.get("size")
         cpu, ram = row.get("vcpu"), row.get("memory_mb")
         if not isinstance(name, str) or not name or not all(type(v) is int and v > 0 for v in (cpu, ram)):
             continue
-        # Older configs omit disk. Only these two legacy guarantees are known.
-        disk = row.get("disk_gb", {"small": 40, "default": 50}.get(name))
+        # Only for choosing and showing: these sizes have at least this disk, also where the service doesn't say it.
+        disk = row.get("disk_gb", {"small": 25, "default": 50}.get(name))
         if disk is not None and (type(disk) is not int or disk <= 0):
             continue
         sizes[name] = cpu, ram / 1024, disk
     return sizes
+
+
+def _asked(resources):
+    """The resources asked for, or None. Without any, the service gives the account's own size."""
+    read = resources.get if isinstance(resources, dict) else lambda key: getattr(resources, key, None)
+    values = tuple(read(key) for key in ("cpu", "memory", "disk"))
+    return None if resources is None or values == (None, None, None) else values
 
 
 def _size(resources, sizes):
@@ -626,8 +658,24 @@ def _settings(params, config, sizes, client):
         cpu, memory, _ = sizes[snap.size]
         sizes = {snap.size: (cpu, memory, snap.disk_gb)}
         options["from_snapshot"] = snap.id
-    settings = dict(name=params.name, size=_size(params.resources, sizes), **mode, **options)
-    return language, settings, ttl, sizes[settings["size"]]
+    size, asked = _size(params.resources, sizes), _asked(params.resources)
+    settings = dict(name=params.name, size=size if asked or reference is not None else None, **mode, **options)
+    return language, settings, ttl, snap.disk_gb if reference is not None else asked and asked[2]
+
+
+def _confirms(info, size, disk, sizes, config):
+    """Whether the new sandbox has what its size promises. A bigger disk is fine."""
+    if info.get("size") not in sizes or size not in (None, info["size"]):
+        return False
+    cpu, memory, _ = sizes[info["size"]]
+    for key, want in (("vcpu", cpu), ("memory_mb", memory * 1024)):
+        if info.get(key) is not None and (type(info[key]) is not int or info[key] != want):
+            return False
+    if config:
+        stated = next(row.get("disk_gb") for row in config["sizes"] if isinstance(row, dict) and row.get("size") == info["size"])
+        disk = max(filter(None, (disk, stated)), default=None)
+    have = info.get("disk_gb")
+    return have is None or disk is None or type(have) is int and have >= disk
 
 
 class _Unavailable:
@@ -781,18 +829,20 @@ class Client:
         if params_end is not None and (end is None or params_end < end):
             end = params_end
         try:
-            config = _call(self._client.config, deadline=min(end, time.monotonic() + 60) if end else None)
+            # With the key, so that the sizes, their disks and what the account gets without a size are its own.
+            config = _call(self._client._request, "GET", "/api/config", config="create", max_json=65536,
+                           deadline=min(end, time.monotonic() + 60) if end else None)
         except GaaraTimeoutError:
             raise GaaraTimeoutError("Configuration timed out. No sandbox was requested.") from None
         sizes = _capacities(config)
-        language, settings, ttl, expected = _settings(params, config, sizes, self._client)
+        language, settings, ttl, disk = _settings(params, config, sizes, self._client)
         self._sizes = sizes
         _remaining(end, "Create timed out before requesting a sandbox.")
         try:
             # The SDK checks the account-specific lifetime feature and confirms both limits.
-            box = _call(self._client.create, _deadline=end, **settings)
+            box = _call(self._client.create, auto_stop=_auto_stop(config), _deadline=end, **settings)
         except GaaraTimeoutError as exc:
-            if "from_snapshot" in settings and exc.sandbox_id:
+            if "from_snapshot" in settings and exc.sandbox_id or exc.message.startswith(_STARTING):
                 raise
             identity = "ID " + exc.sandbox_id if exc.sandbox_id else "no ID returned"
             if settings["name"]:
@@ -813,14 +863,8 @@ class Client:
         offline_restore = "from_snapshot" in settings and settings.get("internet") is False
         if offline_restore and box.internet is not False:
             _discard_unconfirmed(box, "disabled internet")
-        mismatch = False
-        for key, want in zip(("vcpu", "memory_mb", "disk_gb"), (expected[0], expected[1] * 1024, expected[2])):
-            have = box.info.get(key)
-            if have is not None and want is not None:
-                larger_ok = key == "disk_gb" and "from_snapshot" in settings
-                if type(have) is not int or (have < want if larger_ok else have != want):
-                    mismatch = True
-        if box.size != settings["size"] or mismatch:
+        # A copy has the disk of its snapshot, whatever a new sandbox of this size gets.
+        if not _confirms(box.info, settings["size"], disk, sizes, config if "from_snapshot" not in settings else None):
             _discard_unconfirmed(box, "the CPU size")
         # A create response can be abbreviated. Verify missing metadata with
         # a read by the new ID before exposing the sandbox to this client.
@@ -932,9 +976,10 @@ class Sandbox:
         """Copy files and VM variables, including passwords and keys, into a new billed sandbox."""
         end = _deadline(timeout)
         api = self._client._client
-        if not _supported(api, "fork"):
+        config = _call(api._request, "GET", "/api/config", config="create")
+        if not feature(config, "fork"):
             _unsupported("fork on this server")
-        labels = _supported(api, "labels")
+        labels = feature(config, "labels")
         source = _call(api.get, self.id)
         if source.id != self.id:
             raise GaaraSandboxError("Unexpected fork source")
@@ -943,7 +988,7 @@ class Sandbox:
         options = _copy_limits(source)
         _remaining(end, "Fork timed out before requesting a copy")
         # An explicit internet=True would override a restricted source with open access.
-        copy = _call(source.fork, name=name, _deadline=end, **options)
+        copy = _call(source.fork, name=name, auto_stop=_auto_stop(config), _deadline=end, **options)
         if copy.id == self.id:
             raise GaaraSandboxError("Unexpected fork identity. Check client.list().")
         if copy.internet is not internet:
@@ -1022,7 +1067,8 @@ class Sandbox:
     def state(self):
         return {"running": SandboxState.STARTED, "ready": SandboxState.STARTED,
                 "frozen": SandboxState.STOPPED, "paused": SandboxState.STOPPED,
-                "saved": SandboxState.STOPPED, "starting": SandboxState.STARTING,
+                "saved": SandboxState.STOPPED, "stopped": SandboxState.STOPPED,
+                "stopping": SandboxState.STOPPING, "starting": SandboxState.STARTING,
                 "waking": SandboxState.STARTING, "freezing": SandboxState.STOPPING,
                 "deleted": SandboxState.DELETED, "failed": SandboxState.ERROR,
                 "damaged": SandboxState.ERROR}.get(self._box.state, self._box.state)
@@ -1071,7 +1117,12 @@ class Sandbox:
 
     def start(self, timeout=60):
         end = _deadline(timeout)
-        _call(self._box.wake)
+        try:
+            _call(self._box.wake)
+        except GaaraSandboxError as exc:
+            if exc.code != "sandbox_stopped":
+                raise
+            _call(self._box.start)
         if self.state != "started":
             self._wait_until("started", end)
         if self._box.idle_timeout is not None:
@@ -1302,11 +1353,14 @@ def _argv(argv, cwd=None):
     return argv
 
 
+_LOGIN_SHELL = 'for s in zsh bash sh; do if command -v "$s" >/dev/null; then exec "$s" -c "$1"; fi; done'
+_SCRIPTS.append(_LOGIN_SHELL)
+
+
 def _shell(command):
     if not isinstance(command, str):
         raise GaaraValidationError("command must be a string")
-    return ["sh", "-c", 'for s in zsh bash sh; do if command -v "$s" >/dev/null; then exec "$s" -c "$1"; fi; done',
-            "shell", command]
+    return ["sh", "-c", _LOGIN_SHELL, "shell", command]
 
 
 def _drain(handle):
@@ -2044,6 +2098,7 @@ _GIT_HELPER = (
     'if [ "$p" = https ] && [ "$h" = "$CPU_GIT_HOST" ]; then '
     "printf 'username=%s\\npassword=%s\\n' \"$CPU_GIT_USER\" \"$CPU_GIT_PASSWORD\"; fi; }; f"
 )
+_SCRIPTS.append(_GIT_HELPER)
 
 
 def _git_error(result, env=None):

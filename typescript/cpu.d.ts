@@ -9,6 +9,7 @@ export class GaaraSandboxError extends GaaraError {
 export class GaaraNotFoundError extends GaaraSandboxError {}
 export class GaaraAuthenticationError extends GaaraSandboxError {}
 export class GaaraForbiddenError extends GaaraSandboxError {}
+export class GaaraPlanRequiredError extends GaaraForbiddenError {}
 export class GaaraRateLimitError extends GaaraSandboxError {}
 export class GaaraConflictError extends GaaraSandboxError {}
 export class GaaraBadRequestError extends GaaraSandboxError {}

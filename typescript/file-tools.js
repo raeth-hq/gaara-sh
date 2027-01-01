@@ -34,7 +34,7 @@ export function fileTools({ exec, raw, error, sdk }) {
     } catch (cause) {
       const uncertain = sdk
         ? (response ? cause.code !== "not_supported" : ["server_error", "timeout", "server_unreachable"].includes(cause.code))
-        : !["not_logged_in", "no_credit", "sandbox_stopped", "not_found", "not_supported", "invalid_request", "permission_denied"].includes(cause.code);
+        : !["not_logged_in", "no_credit", "sandbox_stopped", "sandbox_ended", "not_found", "not_supported", "invalid_request", "permission_denied"].includes(cause.code);
       if (uncertain && ["put", "push", "move", "remove", "mkdir", "chmod"].includes(op)) {
         throw error("unconfirmed", "The sandbox may have changed. Check the destination before retrying.");
       }

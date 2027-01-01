@@ -1,4 +1,4 @@
-"""Tests of gaara_sh.cpu. The transport never opens a socket."""
+"""Tests of gaara_sh.cpu. Only SmallDiskTests opens a socket, to its own stand-in on this machine."""
 import asyncio
 import base64
 import hashlib
@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -33,7 +34,9 @@ class Transport:
             dict(size="default", vcpu=4, memory_mb=8192),
             dict(size="small", vcpu=2, memory_mb=4096),
         ]
+        self.default = "small"  # What the account gets without a size.
         self.calls = []
+        self.configs = []
         self.boxes = {}
         self.files = {}
         self.snapshots = {}
@@ -45,7 +48,8 @@ class Transport:
     def request(self, method, path, body=None, **options):
         self.calls.append((method, path, body))
         if options.get("config"):
-            return dict(features=self.features, sizes=self.sizes)
+            self.configs.append(options["config"])
+            return dict(features=self.features, sizes=self.sizes, size=self.default)
         if options.get("snapshots"):
             if not path:
                 return dict(snapshots=list(self.snapshots.values()))
@@ -58,7 +62,7 @@ class Transport:
             raise sdk.GaaraError("not_found", "Missing snapshot")
         if not path and method == "POST":
             identifier = f"sbx_{len(self.boxes) + 1}"
-            row = dict(body, id=identifier, state="running")
+            row = dict(dict(size=self.default), **body, id=identifier, state="running")
             if "from_snapshot" in row:
                 row.update(from_snapshot_id=body["from_snapshot"], internet=self.copy_internet)
             if "timeout" in row:
@@ -173,7 +177,7 @@ class Examples(unittest.TestCase):
 
     def test_create(self):
         sandbox = self.client.create()
-        self.assertEqual((sandbox.cpu, sandbox.memory, sandbox.disk), (2, 4, 40))
+        self.assertEqual((sandbox.cpu, sandbox.memory, sandbox.disk), (2, 4, 25))
         self.assertEqual(self.api.boxes[sandbox.id]["mode"], "standby")
         self.assertEqual(self.api.boxes[sandbox.id]["idle_minutes"], 15)
 
@@ -278,7 +282,7 @@ class Examples(unittest.TestCase):
         self.assertFalse(self.api.boxes)
 
     def test_offered_sizes_only(self):
-        self.api.sizes = [dict(size="new", vcpu=8, memory_mb=16384)]
+        self.api.sizes, self.api.default = [dict(size="new", vcpu=8, memory_mb=16384)], "new"
         with self.assertRaises(sdk.GaaraSandboxError):
             self.client.create(sdk.CreateSandboxBaseParams(resources=sdk.Resources(disk=1)))
         self.api.sizes[0]["disk_gb"] = 100
@@ -389,8 +393,60 @@ class Examples(unittest.TestCase):
         self.assertFalse(self.api.boxes)
         self.assertEqual(self.api.calls[-1][:2], ("DELETE", "/sbx_1"))
 
+    def made(self, resources=None, **answer):
+        """What was ordered and what came, or the error."""
+        self.api.on_create = lambda row: dict(row, **answer)
+        self.api.calls.clear()
+        try:
+            box = self.client.create(sdk.CreateSandboxBaseParams(resources=resources))
+        except sdk.GaaraSandboxError as error:
+            box = error
+        orders = [body for method, path, body in self.api.calls if method == "POST" and not path]
+        return orders[0] if orders else None, box
+
+    def test_a_bigger_disk_is_kept_and_a_smaller_one_is_not(self):
+        for stated in (None, 100):
+            for row in self.api.sizes:
+                row.pop("disk_gb", None)
+                row.update({} if stated is None else {"disk_gb": stated})
+            for have, fine in ((500, True), (100, True), (40, stated is None), (10, stated is None), ("100", stated is None), (100.0, stated is None), (None, True)):
+                for resources in (None, sdk.Resources(cpu=4)):
+                    with self.subTest(stated=stated, have=have, resources=resources):
+                        _, box = self.made(resources, disk_gb=have)
+                        self.assertEqual(isinstance(box, sdk.Sandbox), fine, box)
+                        self.assertEqual(self.api.calls[-1][0] == "DELETE", not fine)
+        # Whoever asks for a disk gets at least that, also where the service states none.
+        for row in self.api.sizes:
+            del row["disk_gb"]
+        for have, fine in ((45, True), (100, True), (44, False)):
+            order, box = self.made(sdk.Resources(disk=45), disk_gb=have)
+            self.assertEqual((order["size"], isinstance(box, sdk.Sandbox)), ("default", fine))
+
+    def test_without_resources_the_account_gets_its_own_size(self):
+        self.api.sizes = [dict(size=size, vcpu=cpu, memory_mb=2048 * cpu, disk_gb=disk) for size, cpu, disk in
+                          (("small", 2, 100), ("default", 4, 100), ("large", 8, 200), ("larger", 16, 400))]
+        self.api.default = "default"
+        for resources in (None, sdk.Resources(), {}, sdk.CreateSandboxResources()):
+            order, box = self.made(resources)
+            self.assertNotIn("size", order)
+            self.assertEqual((box.cpu, box.memory, box.disk), (4, 8, 100))
+        # It is compared with the size that came.
+        for wrong in (dict(vcpu=2), dict(memory_mb=4096), dict(disk_gb=99), dict(size="huge"), dict(size=None)):
+            with self.subTest(wrong):
+                self.assertIsInstance(self.made(**wrong)[1], sdk.GaaraSandboxError)
+                self.assertEqual(self.api.calls[-1][0], "DELETE")
+        # Whoever asks for something gets the smallest that fits.
+        for resources, size in ((dict(cpu=1), "small"), (dict(memory=9), "large"), (dict(disk=101), "large"), (dict(cpu=9), "larger"), (dict(disk=300), "larger")):
+            self.assertEqual(self.made(resources)[0]["size"], size)
+        # Also a size that came back must be the one asked for.
+        self.assertIsInstance(self.made(dict(cpu=1), size="default")[1], sdk.GaaraSandboxError)
+
+    def test_the_sizes_come_from_the_answer_for_this_key(self):
+        self.client.create()
+        self.assertEqual(self.api.configs[0], "create")
+
     def test_size_cleanup_unconfirmed(self):
-        self.api.on_create = lambda row: dict(row, disk_gb=20)
+        self.api.on_create = lambda row: dict(row, vcpu=1)
         original = self.api.request
 
         def request(method, *args, **kwargs):
@@ -700,6 +756,13 @@ class Examples(unittest.TestCase):
         with self.assertRaises(sdk.GaaraValidationError):
             box.fs.download_files(None)
 
+    def test_plan_sizes(self):
+        self.assertEqual(self.made(dict(disk=26))[0]["size"], "default")
+        self.api.sizes[1]["disk_gb"] = 40
+        self.assertEqual(self.made(dict(disk=26))[0]["size"], "small")
+        self.api.sizes[1]["fits"] = False
+        self.assertEqual(self.made(dict(cpu=1))[0]["size"], "default")
+
     def test_advertised_disk_size(self):
         for row in self.api.sizes:
             row["disk_gb"] = 10 if row["size"] == "small" else 25
@@ -793,7 +856,7 @@ class Examples(unittest.TestCase):
             self.assertEqual(caught.exception.sandbox_id, identifier)
 
     def test_config_timeout(self):
-        with patch.object(self.client._client, "config", side_effect=TimeoutError()):
+        with patch.object(sdk.Gaara, "_request", side_effect=TimeoutError()):
             with self.assertRaisesRegex(sdk.GaaraTimeoutError, "No sandbox was requested"):
                 self.client.create()
         self.assertFalse(self.api.boxes)
@@ -832,7 +895,8 @@ class Examples(unittest.TestCase):
                                       "running_limit key_limit stored_limit key_no_right",
             sdk.GaaraServiceUnavailableError: "capacity no_room no_capacity small_available not_ready "
                                                "desktop_starting server_busy creates_paused network_unverified",
-            sdk.GaaraRateLimitError: "traffic_limit command_record_limit too_many_requests rate_limited state_change_limit",
+            sdk.GaaraPlanRequiredError: "plan_required",
+            sdk.GaaraRateLimitError: "start_limit traffic_limit command_record_limit too_many_requests rate_limited state_change_limit",
             sdk.GaaraBadRequestError: "picture_too_large too_large invalid_request cannot_pause not_supported "
                                       "environment_not_found",
             sdk.GaaraTimeoutError: "queue_timeout timeout",
@@ -866,6 +930,14 @@ class Examples(unittest.TestCase):
                 with self.assertRaisesRegex(sdk.GaaraSandboxError, hint) as caught:
                     box.process.exec("true", env={"A": "private"})
             self.assertNotIn("private", str(caught.exception))
+
+        # The package has checked this sentence of the service.
+        error = sdk.GaaraError("no_credit", "Add credit before running another command.")
+        error._told = True
+        with patch.object(box._box.commands, "start", side_effect=error):
+            with self.assertRaises(sdk.GaaraForbiddenError) as caught:
+                box.process.exec("true", env={"A": "private"})
+        self.assertEqual(str(caught.exception), "Add credit before running another command.")
 
     def test_a_missing_environment_is_no_finished_deletion(self):
         box = self.client.create()
@@ -1018,6 +1090,82 @@ for operation, args in {
     "set_auto_delete_interval": (0,), "set_ttl": (60,), "refresh_activity": (), "set_public": (True,),
 }.items():
     setattr(Examples, "test_" + operation, rejected_operation(operation, args))
+
+
+class SmallDiskTests(unittest.TestCase):
+    """A Small with 25 GB, asked over HTTP. The app says 25 only to this key and a package that knows two modes."""
+
+    def setUp(self):
+        self.stated = True
+        self.orders, self.deleted = [], []
+        case = self
+
+        class App(BaseHTTPRequestHandler):
+            def answer(self, data):
+                body = json.dumps(data).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def rows(self):
+                known = (self.headers.get("Authorization") == "Bearer fake-test-key"
+                         and "two-modes" in self.headers.get("Gaara-Knows", ""))
+                return [dict(size="small", vcpu=2, memory_mb=4096, disk_gb=25 if known else 40),
+                        dict(size="default", vcpu=4, memory_mb=8192, disk_gb=50)]
+
+            def do_GET(self):
+                if self.path != "/api/config":
+                    return self.send_error(404)
+                rows = self.rows()
+                if not case.stated:
+                    for row in rows:
+                        del row["disk_gb"]
+                self.answer(dict(features=["commands", "modes"], size="small", sizes=rows))
+
+            def do_POST(self):
+                order = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                case.orders.append(order.get("size"))
+                row = next(row for row in self.rows() if row["size"] == (order.get("size") or "small"))
+                self.answer(dict(dict(order, **row), id="sbx_1", name="notes", state="running"))
+
+            def do_DELETE(self):
+                case.deleted.append(self.path)
+                self.answer(dict(ok=True))
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), App)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = patch.dict(os.environ, GAARA_URL="http://127.0.0.1:%d" % server.server_port)
+        address.start()
+        self.addCleanup(address.stop)
+
+    def made(self, resources=None):
+        """The disk of the new sandbox, the sizes ordered and what was deleted."""
+        try:
+            box = Example(Settings(api_key="fake-test-key")).create(sdk.CreateSandboxBaseParams(resources=resources))
+        except Failure as error:
+            return str(error), self.orders, self.deleted
+        return box.disk, self.orders, self.deleted
+
+    def test_a_small_with_25_gb_is_kept(self):
+        self.assertEqual(self.made(), (25, [None], []))
+
+    def test_a_small_with_25_gb_is_kept_when_the_config_names_no_disk(self):
+        self.stated = False
+        self.assertEqual(self.made(), (25, [None], []))
+
+    def test_30_gb_is_a_medium(self):
+        self.assertEqual(self.made(sdk.Resources(disk=30)), (50, ["default"], []))
+
+    def test_30_gb_is_a_medium_when_the_config_names_no_disk(self):
+        self.stated = False
+        self.assertEqual(self.made(sdk.Resources(disk=30)), (50, ["default"], []))
 
 
 class CopyTests(unittest.TestCase):
@@ -1211,6 +1359,18 @@ class CopyTests(unittest.TestCase):
             policy = dict(mode="allow", allow=entries[::-1])
             copy = self.box.fork()
             self.assertIn(copy.id, self.api.boxes)
+
+    def test_fork_without_settings(self):
+        original = self.api.request
+
+        def request(method, path, body=None, **kwargs):
+            if path == "/api/config":
+                raise sdk.GaaraError("server_error", "Unreadable")
+            return original(method, path, body, **kwargs)
+        with patch.object(self.client._client, "_request", request), self.assertRaises(Failure) as caught:
+            self.box.fork()
+        self.assertEqual(caught.exception.code, "server_error")
+        self.assertFalse(any(p.endswith("/fork") for _, p, _ in self.api.calls))
 
     def test_fork_source_missing(self):
         self.api.boxes.clear()

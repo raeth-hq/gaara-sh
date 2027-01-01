@@ -139,6 +139,27 @@ finally:
     box.delete()
 ```
 
+## Auto-stop
+
+A sandbox you create with this package can stop by itself. It keeps its files, and you can start it again. `auto_stop` is the time
+until then in seconds, from 60. `None` turns it off. If you leave it out, Gaara chooses.
+
+```python
+from gaara_sh import Gaara
+
+box = Gaara().create(auto_stop=7200)
+try:
+    print(box.extend(600)["extended_by"], box.stops_in)
+finally:
+    box.delete()
+```
+
+`extend()` adds time. While the sandbox is stopped, other calls fail with `sandbox_stopped`. `start()`
+starts it again with its own `auto_stop`, and `extend()` starts it with the time you give. A running
+sandbox costs money.
+
+At `ends_at` the sandbox stops for good. It is then deleted with its files. No call moves this time.
+
 ## Snapshots and copies
 
 A copy contains all files, including saved conversations from Codex and Claude Code, and starts signed out.
@@ -214,7 +235,7 @@ finally:
 
 `target` and `auto_archive_interval` have no effect and give a warning. Gaara chooses the location.
 
-By default, a positive `auto_stop_interval` pauses the sandbox after that many idle minutes. Calling `stop()` on an ephemeral sandbox you created with this client deletes it.
+By default, a positive `auto_stop_interval` pauses the sandbox after that many idle minutes. It is not the `auto_stop` above, which is off here unless your account has a limit. Calling `stop()` on an ephemeral sandbox you created with this client deletes it.
 
 For a private Git repository, use an HTTPS URL and pass a username and a password or token. Gaara passes the token to that git command as an environment variable. Use a token with access to only this repository and a short expiry date.
 
@@ -240,6 +261,34 @@ environment. A sandbox ID works in every environment you can see.
 The error `environment_not_found` means that the workspace has no environment
 with this name. If you choose one but environments aren't available for your
 account yet, every call ends with `not_supported`.
+
+## Changes in 0.2.7
+
+- Check `run_until` and `pause_reason` to see when a sandbox must pause and why it paused.
+- The SDK waits for start limits within the request timeout. The CPU client raises `GaaraPlanRequiredError` if the server returns `plan_required`.
+- Harbor skips sizes the account cannot use and waits for start limits without counting them as failed starts.
+
+## Changes in 0.2.6
+
+- `mode` takes `standby` or `always-on`. Code that still says `instant` keeps working: the sandbox uses Standby and pauses after 5 quiet minutes, and you get a warning.
+- Harbor: new options `cache` and `gaara_sign_in`.
+- Harbor: Docker asks `mirror.gcr.io` first for public images from Docker Hub. `--ek docker_hub_mirror=false` turns off the mirror for a run. If you sign in to Docker Hub by hand in a VM you keep, Docker also sends your login to the mirror when it is enabled.
+- Harbor: a VM you keep with `--no-delete` pauses and stays available for 24 hours. The message tells you how to open it.
+- Harbor: a warning names the variables of your computer that a task's Compose file asks for.
+- Harbor: if a VM stopped by itself, the error says so.
+- All old options and the line `-e gaara_sh.harbor:Gaara` work as before.
+- `auto_stop` for `create()` and `fork()`: the sandbox stops after this time and keeps its files. New:
+  `extend()`, `start()`, `stops_in` and `ends_at`. See [Auto-stop](#auto-stop).
+- If a sandbox stops while you wait for a command, you get `sandbox_stopped`. The command goes on after
+  `start()`.
+- Auto-stop is off for sandboxes from the CPU client, unless your account has a limit. `auto_stop_interval`
+  is still the pause.
+- A sandbox from the CPU client without `resources` and without a snapshot now gets the usual size of
+  your account, as with `Gaara().create()`. Before, it always got the smallest size. A larger size costs
+  more, so set `resources` if you want a certain one.
+- If a new sandbox or a copy is still starting when the wait ends, you get `timeout` with
+  `error.sandbox_id`. Get it later with this ID, don't create a second one.
+- `pip install "gaara-sh[harbor]"` also installs the version of Harbor that this package works with.
 
 ## Changes in 0.2.4
 
@@ -282,8 +331,10 @@ This part needs Python 3.12 or newer and Harbor 0.32. The rest of the package st
 
 ```sh
 uv venv --python 3.12
-uv pip install "harbor==0.32.0" gaara-sh
+uv pip install "gaara-sh[harbor]"
 ```
+
+With pip it is `pip install "gaara-sh[harbor]"`.
 
 Set `GAARA_API_KEY` and run a task. Put the folder of your task in place of `PATH/TO/TASK`. The agent `oracle` runs the solution that comes with the task, without an AI model.
 

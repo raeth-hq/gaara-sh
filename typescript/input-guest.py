@@ -33,7 +33,9 @@ def send(request):
                     return json.loads(stream.readline(256))
         except (FileNotFoundError, ConnectionRefusedError):
             if time.monotonic() >= until:
-                return "occupied" if request[0] == "open" and os.path.lexists(folder) else "closed"
+                if request[0] == "open":
+                    return "occupied" if os.path.lexists(folder) else "absent"
+                return "closed"
             time.sleep(0.02)
 
 

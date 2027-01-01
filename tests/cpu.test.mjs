@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import timers from "node:timers/promises";
 import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
@@ -8,7 +9,7 @@ import { readFile, writeFile, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GaaraError } from "../typescript/index.js";
-import { operationDeadline } from "../typescript/create-options.js";
+import { accountConfig, operationDeadline, told } from "../typescript/create-options.js";
 import { Client as Example, Config as Settings, GaaraSandboxError as Failure, GaaraForbiddenError as Forbidden, GaaraBadRequestError as BadRequest,
   GaaraNotFoundError as Missing, GaaraFileNotFoundError, GaaraTimeoutError, GaaraProcessExecutionTimeoutError,
   Resources, Image, CreateSandboxFromSnapshotParams, CreateSandboxFromImageParams } from "../typescript/cpu.js";
@@ -78,7 +79,9 @@ function fixture(features = ["commands", "modes"]) {
   };
   const api = client._api = {
     async supports(name) { return features.includes(name); },
-    async config() { return { features, sizes: state.sizes }; },
+    async config() { return { features, sizes: state.sizes, size: "small" }; },
+    // The answer for this key. state.size is what the account gets without a size.
+    async [accountConfig]() { state.asked = (state.asked ?? 0) + 1; return { features, sizes: state.own ?? state.sizes, size: state.size ?? "small" }; },
     async create(settings) {
       if ((settings.timeout || settings.idleTimeout) && !features.includes("lifetime"))
         throw new GaaraError("not_supported", "No lifetime support.");
@@ -86,7 +89,7 @@ function fixture(features = ["commands", "modes"]) {
       const { env, signal, [operationDeadline]: end, ...rest } = settings;
       if (end !== undefined) assert.equal(typeof end, "number");
       creates.push(rest);
-      const info = { ...rest, id, name: settings.name ?? id, state: "running", env_names: Object.keys(env ?? {}) };
+      const info = { size: state.size ?? "small", ...rest, id, name: settings.name ?? id, state: "running", env_names: Object.keys(env ?? {}) };
       const raw = {
         info, commands, files: storage, desktop: {},
         get id() { return info.id; }, get name() { return info.name; }, get state() { return info.state; },
@@ -164,7 +167,7 @@ test("alias example", async () => {
 test("v0 create and lifecycle", async () => {
   const { client, creates } = fixture();
   const box = await client.v0.create(new CreateSandboxFromSnapshotParams({ name: "work" }));
-  assert.deepEqual(creates[0], { size: "small", mode: "standby", idleMinutes: 15, name: "work" });
+  assert.deepEqual(creates[0], { mode: "standby", idleMinutes: 15, name: "work", autoStop: null });
   assert.equal((await client.get("work")).id, box.id);
   await client.stop(box);
   assert.equal(box.state, "stopped");
@@ -188,6 +191,70 @@ for (const [request, expected] of [[{ cpu: 1 }, "small"], [{ disk: 41 }, "defaul
     }
   });
 }
+async function made(f, resources, answer) {
+  f.onCreate = box => { Object.assign(box.info, answer); };
+  const box = await f.client.create({ resources }).catch(error => error);
+  return [f.creates.at(-1), box];
+}
+test("plan sizes respect a blocked size and the Small disk fallback", async () => {
+  const f = fixture();
+  assert.equal((await made(f, { disk: 26 }))[0].size, "default");
+  f.sizes = sizes.map(row => row.size === "small" ? { ...row, disk_gb: 40 } : row);
+  assert.equal((await made(f, { disk: 26 }))[0].size, "small");
+  f.sizes[1].fits = false;
+  assert.equal((await made(f, { cpu: 1 }))[0].size, "default");
+});
+
+test("a bigger disk is kept and a smaller one is not", async () => {
+  const f = fixture();
+  for (const stated of [undefined, 100]) {
+    f.sizes = sizes.map(size => ({ ...size, disk_gb: stated }));
+    for (const [have, fine] of [[500, true], [100, true], [40, !stated], [10, !stated], ["100", !stated], [100.5, !stated], [undefined, true]]) {
+      for (const resources of [undefined, { cpu: 4 }]) {
+        const count = f.boxes.size, [, box] = await made(f, resources, { disk_gb: have });
+        assert.equal(box instanceof Failure, !fine, stated + " " + have);
+        assert.equal(f.boxes.size, count + fine);
+      }
+    }
+  }
+  // Whoever asks for a disk gets at least that, also where the service states none.
+  f.sizes = sizes;
+  for (const [have, fine] of [[45, true], [100, true], [44, false]]) {
+    const [order, box] = await made(f, { disk: 45 }, { disk_gb: have });
+    assert.deepEqual([order.size, box instanceof Failure], ["default", !fine]);
+  }
+});
+test("without resources the account gets its own size", async () => {
+  const f = fixture();
+  // Only the answer for this key has the sizes of the account.
+  f.own = [["small", 2, 100], ["default", 4, 100], ["large", 8, 200], ["larger", 16, 400]].map(([size, vcpu, disk_gb]) => ({ size, vcpu, memory_mb: 2048 * vcpu, disk_gb }));
+  f.size = "default";
+  for (const resources of [undefined, {}, new Resources({})]) {
+    const [order, box] = await made(f, resources);
+    assert.ok(!("size" in order));
+    assert.deepEqual([box.cpu, box.memory, box.disk], [4, 8, 100]);
+  }
+  assert.equal(f.asked, 3);
+  for (const wrong of [{ vcpu: 2 }, { memory_mb: 4096 }, { disk_gb: 99 }, { size: "huge" }, { size: undefined }]) {
+    assert.ok((await made(f, undefined, wrong))[1] instanceof Failure, JSON.stringify(wrong));
+  }
+  for (const [resources, size] of [[{ cpu: 1 }, "small"], [{ memory: 9 }, "large"], [{ disk: 101 }, "large"], [{ cpu: 9 }, "larger"], [{ disk: 300 }, "larger"]]) {
+    assert.equal((await made(f, resources))[0].size, size);
+  }
+  assert.ok((await made(f, { cpu: 1 }, { size: "default" }))[1] instanceof Failure);
+});
+test("the sizes come from the answer for this key", async t => {
+  const asked = [];
+  t.mock.method(globalThis, "fetch", async (url, req) => {
+    if (new URL(url).pathname === "/api/config") {
+      asked.push(new Headers(req.headers).get("authorization"));
+      return Response.json({ features: ["modes"], sizes });
+    }
+    return Response.json({ size: "small", ...JSON.parse(req.body), id: "sbx_1", state: "running" });
+  });
+  await new Example({ apiKey: key }).create();
+  assert.equal(asked[0], "Bearer " + key);
+});
 test("size confirmation and cleanup", async () => {
   const f = fixture();
   f.onCreate = b => { delete b.info.size; };
@@ -326,7 +393,7 @@ for (const busy of [false, true]) {
         return Response.json({ code: "server_busy" }, { status: 429, headers: { "Retry-After": "10" } });
       }
       if (!busy) now += 10000;
-      return Response.json({ ...posts.at(-1), id: "sbx_short", state: "running", expires_at: "2030-04-05T10:05:10Z" });
+      return Response.json({ size: "small", ...posts.at(-1), id: "sbx_short", state: "running", expires_at: "2030-04-05T10:05:10Z" });
     });
     const client = new Example({ apiKey: key });
     const box = await client.create({ ttlMinutes: 0.1 });
@@ -353,7 +420,7 @@ test("short TTL server fallback", async () => {
 test("always on", async () => {
   const f = fixture();
   await f.client.create({ autoStopInterval: 0, autoDeleteInterval: -1 });
-  assert.deepEqual(f.creates[0], { size: "small", mode: "always-on" });
+  assert.deepEqual(f.creates[0], { mode: "always-on", autoStop: null });
 });
 for (const params of [{ ephemeral: true, autoStopInterval: 0 }, { autoDeleteInterval: 1440 }, { ttlMinutes: 1441 },
   { networkAllowList: "example.org" }, { image: "custom" }, { volumes: [{}] }, { networkBlockAll: 1 }, { timeout: -1 }]) {
@@ -385,6 +452,10 @@ test("command env field and safe error", async () => {
   b._box.commands.start = async () => { throw new GaaraError("no_credit", "private"); };
   await assert.rejects(b.process.executeCommand("true", undefined, { X: "private" }),
     e => e instanceof Forbidden && /credit/.test(e.message) && !e.message.includes("private"));
+  // The package has checked this sentence of the service.
+  b._box.commands.start = async () => { throw Object.assign(new GaaraError("no_credit", "Add credit before running another command."), { [told]: true }); };
+  await assert.rejects(b.process.executeCommand("true", undefined, { X: "private" }),
+    e => e instanceof Forbidden && e.message === "Add credit before running another command.");
 });
 test("a missing environment is no finished deletion, and a limited key is named", async () => {
   const f = fixture(["command_env"]);
@@ -831,7 +902,7 @@ function copyTransport(t) {
     const path = new URL(url).pathname, method = req.method;
     const body = req.body ? JSON.parse(req.body) : {};
     f.calls.push({ method, path, body });
-    if (path === "/api/config") return Response.json({ features: f.features, sizes });
+    if (path === "/api/config") return Response.json({ features: f.features, sizes }, { status: f.unreadable ? 500 : 200 });
     if (path === "/v1/sandboxes" && method === "GET") return Response.json({ sandboxes: [source, ...(f.child ? [f.child] : [])] });
     if (path === "/v1/snapshots") return Response.json({ snapshots: [snapshot] });
     if (path.startsWith("/v1/snapshots/")) return Response.json(method === "DELETE" ? { ok: true } : snapshot);
@@ -955,6 +1026,9 @@ test("fork inherits exact network rules without sending any override", async t =
 });
 test("snapshot and fork features absent prevent requests", async t => {
   const f = copyTransport(t), box = await f.client.get("source");
+  f.unreadable = true;
+  await assert.rejects(box.fork(), e => e.code === "server_error");
+  f.unreadable = false;
   f.features = [];
   await assert.rejects(box.fork(), /fork/);
   await assert.rejects(f.client.create({ snapshot: "base" }), /snapshot/);
@@ -1026,4 +1100,48 @@ test("copy errors identify the VM on startup timeout", async () => {
   const identified = e => e.sandbox_id === "sbx_copy" && e.message.includes("Sandbox sbx_copy may still exist");
   await assert.rejects(source.fork(), identified);
   await assert.rejects(f.client.create({ snapshot: "base" }), identified);
+});
+
+// A Small with 25 GB, asked over HTTP. The app says 25 only to this key and a package that knows two modes.
+// Last in this file: real connections leave timers behind, and cases above replace the clock and the timers.
+async function smallDisk(t, stated, resources) {
+  const orders = [], deleted = [];
+  const server = createServer(async (req, res) => {
+    const known = req.headers.authorization === "Bearer " + key && (req.headers["gaara-knows"] ?? "").includes("two-modes");
+    const rows = [{ ...sizes[1], disk_gb: known ? 25 : 40 }, { ...sizes[0], disk_gb: 50 }];
+    let text = "", answer = { ok: true };
+    for await (const chunk of req) text += chunk;
+    if (req.url === "/api/config") {
+      answer = { features: ["commands", "modes"], size: "small", sizes: rows.map(({ disk_gb, ...row }) => stated ? { ...row, disk_gb } : row) };
+    } else if (req.method === "POST") {
+      const order = JSON.parse(text);
+      orders.push(order.size ?? null);
+      answer = { ...order, ...rows.find(row => row.size === (order.size ?? "small")), id: "sbx_1", name: "notes", state: "running" };
+    } else if (req.method === "DELETE") deleted.push(req.url);
+    else res.statusCode = 404;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(answer));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const before = process.env.GAARA_URL;
+  process.env.GAARA_URL = "http://127.0.0.1:" + server.address().port;
+  t.after(() => {
+    if (before === undefined) delete process.env.GAARA_URL; else process.env.GAARA_URL = before;
+    server.closeAllConnections();
+    server.close();
+  });
+  const box = await new Example(new Settings({ apiKey: key })).create({ resources }).catch(error => error);
+  return [box instanceof Error ? box.message : box.disk, orders, deleted];
+}
+test("small disk: a Small with 25 GB is kept", async t => {
+  assert.deepEqual(await smallDisk(t, true), [25, [null], []]);
+});
+test("small disk: a Small with 25 GB is kept when the config names no disk", async t => {
+  assert.deepEqual(await smallDisk(t, false), [25, [null], []]);
+});
+test("small disk: 30 GB is a Medium", async t => {
+  assert.deepEqual(await smallDisk(t, true, { disk: 30 }), [50, ["default"], []]);
+});
+test("small disk: 30 GB is a Medium when the config names no disk", async t => {
+  assert.deepEqual(await smallDisk(t, false, { disk: 30 }), [50, ["default"], []]);
 });

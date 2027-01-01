@@ -9,7 +9,7 @@ import uuid
 import weakref
 from pathlib import Path
 
-from .client import GaaraError, _encode, _invalid, _unexpected
+from .client import _SCRIPTS, GaaraError, _encode, _invalid, _unexpected
 
 _BEAT = 45
 _STALL = 30
@@ -17,9 +17,14 @@ _CHUNK = 18000
 _ID = re.compile(r"in-([pt])([gr])-[a-f0-9]{32}")
 _HELPER = Path(__file__).with_name("_input_guest.py").read_text(encoding="utf-8")
 _SENDER = _HELPER.split("# Runner")[0]
+_SCRIPTS += [_HELPER, _SENDER]
 _RETRY = {"server_error", "server_unreachable", "timeout", "server_busy", "not_ready", "sandbox_busy",
           "too_many_requests", "rate_limited"}
 _CLOSED = "The command input is closed."
+
+
+def _can_retry(error):
+    return error.code in _RETRY and getattr(error, "retryable", None) is not False
 
 
 def _size(cols, rows):
@@ -85,12 +90,25 @@ class Input:
             body["root"] = True
         return self.invoke("POST", "/exec", body, command=True, replay=False, deadline=deadline)
 
+    def _running(self, deadline):
+        data = self.invoke("GET", f"/commands/{self.id}?stdout=0&stderr=0&wait=0",
+                           command=True, replay=False, deadline=deadline)
+        return data.get("command_id") == self.id and data.get("state") == "running"
+
+    def _retry_open(self, until):
+        if not self.fresh:
+            return False
+        try:
+            return self._running(min(until, time.monotonic() + 10))
+        except GaaraError as error:
+            if _can_retry(error):
+                return True
+            raise GaaraError(error.code, "Could not send command input.") from None
+
     def beat(self):
         if self.done.is_set() or self.lock.locked():
             return
-        data = self.invoke("GET", f"/commands/{self.id}?stdout=0&stderr=0&wait=0",
-                           command=True, replay=False, deadline=time.monotonic() + 10)
-        if data.get("command_id") != self.id or data.get("state") != "running":
+        if not self._running(time.monotonic() + 10):
             self.done.set()
             return
         box = self.invoke("GET", "", replay=False, deadline=time.monotonic() + 10)
@@ -119,7 +137,7 @@ class Input:
             try:
                 result = self._exec(args, min(until, now + 10), request_id)
             except GaaraError as error:
-                if error.code not in _RETRY or getattr(error, "retryable", None) is False:
+                if not _can_retry(error):
                     raise GaaraError(error.code, "Could not confirm the command input. It may have arrived."
                                      if error.command_id else "Could not send command input.") from None
                 time.sleep(0.1)
@@ -133,9 +151,12 @@ class Input:
                 answer = json.loads(result["stdout"])
             except (KeyError, TypeError, ValueError):
                 raise _unexpected() from None
+            # Only a missing folder can mean startup. A runner that answered "closed" is final.
+            if answer == "absent" and args[0] == "open":
+                answer = "retry" if self._retry_open(until) else "closed"
             if answer in ("retry", "busy"):
                 request_id = "aux-" + uuid.uuid4().hex
-                time.sleep(0.1)
+                time.sleep(max(0, min(0.1, until - time.monotonic())))
                 continue
             if answer == "closed":
                 self.done.set()

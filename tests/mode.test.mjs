@@ -11,21 +11,26 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Gaara, GaaraError } from "../typescript/index.js";
 
+const gone = "Instant is no longer available. Your sandbox uses Standby and pauses after 5 quiet minutes.";
+
 async function exercise() {
   assert.equal(new URL(process.env.GAARA_URL).hostname, "127.0.0.1");
+  const warnings = [];
+  process.on("warning", w => { if (w.name === "Warning") warnings.push(w.message); });
   const client = new Gaara();
   const fails = (promise, code, check = () => true) => assert.rejects(promise, error =>
     error instanceof GaaraError && error.code === code && check(error));
   const plain = await client.create("plain");
   assert.equal(plain.mode, undefined);
   for (const options of [{ mode: "unknown" }, { idleMinutes: 0 }, { idleMinutes: 1441 }, { mode: "always", idleMinutes: 5 },
-    { mode: "instant", idleMinutes: 0 }, { mode: "standby", idle_minutes: 10 }]) {
+    { mode: "instant", idleMinutes: 5 }, { mode: "standby", idle_minutes: 10 }]) {
     await fails(client.create("bad", options), "invalid_request");
   }
+  await fails(client.create("bad", { mode: "unknown" }), "invalid_request", e => e.message === "Choose a mode: standby or always-on.");
   for (const n of [true, "20", 0, 1441, 1.5, NaN, Infinity]) {
     await fails(plain.setMode("standby", n), "invalid_request");
   }
-  await fails(client.create("off", { mode: "instant" }), "not_supported");
+  await fails(client.create("off", { mode: "standby" }), "not_supported");
   await fails(client.create("off", { idleMinutes: 7 }), "not_supported");
   await fails(plain.setMode(undefined, 7), "invalid_request");
   await fails(plain.setMode("always-on"), "not_supported");
@@ -43,7 +48,7 @@ async function exercise() {
   await box.setMode("standby");
   assert.equal(box.mode, "standby");
   assert.equal(box.idleMinutes, 5);
-  await fails(box.setMode("instant"), "server_error", e => /standby.*\(5 min/.test(e.message));
+  await fails(box.setMode("always-on"), "server_error", e => /standby.*\(5 min/.test(e.message));
   assert.equal(box.mode, "standby");
   await box.setMode("standby", 1);
   await box.setMode("standby", 1440);
@@ -52,16 +57,31 @@ async function exercise() {
     e => /may have been created.*client\.list\(\)/.test(e.message));
   for (const message of ["Pause mode is chosen when a sandbox is created.",
     "This server cannot change when a sandbox pauses.", "This server doesn't support that pause mode."]) {
-    await fails(box.setMode("instant"), "not_supported", e => e.message === message);
+    await fails(box.setMode("always-on"), "not_supported", e => e.message === message);
   }
+  assert.deepEqual(warnings, []);
+  // Whoever still asks for instant gets standby with 5 minutes and one warning.
+  await box.setMode("instant");
+  assert.deepEqual([box.mode, box.idleMinutes], ["standby", 5]);
+  const old = await client.create("old", { mode: "instant" });
+  assert.deepEqual([old.mode, old.idleMinutes], ["standby", 5]);
+  assert.deepEqual(warnings, [gone, gone]);
+  // A server can still answer it for a sandbox made before.
+  const still = await client.create("still");
+  assert.equal(still.mode, "instant");
+  assert.equal((await client.get("sbx_1")).mode, "instant");
+  await still.setMode("standby");
+  assert.deepEqual([still.mode, still.idleMinutes], ["standby", 5]);
+  assert.equal(warnings.length, 2);
 }
 
 async function fixture(t, python) {
   const home = mkdtempSync(join(tmpdir(), "gaara-sh-mode-"));
   const root = "/v1/sandboxes";
   let config = 0, creates = 0, patches = 0, reads = 0;
-  const settings = [{ mode: "always-on" }, { mode: "standby", idle_minutes: 5 }, { mode: "instant" },
-    { mode: "standby", idle_minutes: 1 }, { mode: "standby", idle_minutes: 1440 }, ...Array(3).fill({ mode: "instant" })];
+  const settings = [{ mode: "always-on" }, { mode: "standby", idle_minutes: 5 }, { mode: "always-on" },
+    { mode: "standby", idle_minutes: 1 }, { mode: "standby", idle_minutes: 1440 }, ...Array(3).fill({ mode: "always-on" }),
+    ...Array(2).fill({ mode: "standby", idle_minutes: 5 })];
   const box = { id: "sbx_1", state: "frozen", pause_modes: [] };
   let current;
   const server = createServer(async (req, res) => {
@@ -78,11 +98,15 @@ async function fixture(t, python) {
     if (req.url === root) {
       assert.equal(req.method, "POST");
       const body = JSON.parse(await text(req));
-      assert.deepEqual(body, [{ name: "plain" }, { name: "conflict", mode: "always-on" },
+      const { auto_stop, ...rest } = body;
+      assert.equal(auto_stop, "default");
+      assert.deepEqual(rest, [{ name: "plain" }, { name: "conflict", mode: "always-on" },
         { name: "demo", size: "small", mode: "standby", idle_minutes: 20 },
-        { name: "quiet", mode: "standby", idle_minutes: 7 }, { name: "lost", mode: "standby", idle_minutes: 20 }][creates++]);
+        { name: "quiet", mode: "standby", idle_minutes: 7 }, { name: "lost", mode: "standby", idle_minutes: 20 },
+        { name: "old", mode: "standby", idle_minutes: 5 }, { name: "still" }][creates++]);
       if (body.name === "lost") return res.destroy();
       if (body.name === "conflict") return reply({ ...box, name: body.name, mode: "instant" });
+      if (body.name === "still") return reply(current = { ...box, name: body.name, mode: "instant" });
       return reply({ ...box, ...body });
     }
     assert.equal(req.url, root + "/sbx_1");
@@ -116,7 +140,7 @@ async function fixture(t, python) {
   const [[code], stderr] = await Promise.all([once(child, "close"), text(child.stderr)]);
   assert.ok(!stderr.includes("local-fixture"));
   assert.equal(code, 0, stderr);
-  assert.deepEqual({ creates, patches, reads, config }, { creates: 5, patches: 8, reads: 2, config: 16 });
+  assert.deepEqual({ creates, patches, reads, config }, { creates: 7, patches: 10, reads: 3, config: 19 });
 }
 
 if (process.argv[2] === "exercise") await exercise();

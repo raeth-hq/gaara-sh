@@ -1,9 +1,11 @@
 """Validate and confirm public pause settings without waking a sandbox."""
 
+import warnings
+
 from .client import GaaraError
 
-_MODES = ("instant", "standby", "always-on")
-_, _STANDBY, _ALWAYS = _MODES
+_MODES = _STANDBY, _ALWAYS = "standby", "always-on"
+_INSTANT = "instant"  # No longer offered. A sandbox made before can still have it.
 _MIN, _MAX, _DEFAULT = 1, 1440, 5
 
 
@@ -18,11 +20,16 @@ def _unsupported():
 def setting(mode, idle_minutes):
     if mode == "always":
         mode = _ALWAYS
-    if mode not in _MODES:
-        raise GaaraError("invalid_request", "Choose a mode: " + ", ".join(_MODES) + ".")
+    if mode not in (_INSTANT, *_MODES):
+        raise GaaraError("invalid_request", "Choose a mode: " + " or ".join(_MODES) + ".")
     if idle_minutes is not None and (mode != _STANDBY or not _minutes(idle_minutes)):
         raise GaaraError("invalid_request",
                          f"Only {_STANDBY} accepts idle_minutes, a whole number from {_MIN} to {_MAX}.")
+    if mode == _INSTANT:
+        # The warning names the line that called create or set_mode.
+        warnings.warn(f"Instant is no longer available. Your sandbox uses Standby and pauses after {_DEFAULT} quiet minutes.",
+                      stacklevel=3)
+        mode = _STANDBY
     if mode == _STANDBY:
         return dict(mode=mode, idle_minutes=_DEFAULT if idle_minutes is None else idle_minutes)
     return dict(mode=mode)
@@ -43,7 +50,7 @@ def available(client, asked, config=None):
 
 def _label(box):
     mode = box.get("mode")
-    if mode not in _MODES:
+    if mode not in (_INSTANT, *_MODES):
         return None
     if mode != _STANDBY:
         return mode

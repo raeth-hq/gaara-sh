@@ -19,6 +19,8 @@ export class GaaraError extends Error {
   constructor(code: string, message: string, retry_after?: number | null, limit?: number | null, retry_after_ms?: number | null);
   readonly code: string;
   readonly retry_after_ms: number | null;
+  readonly reason: string | null;
+  readonly window: string | null;
   readonly retry_after: number | null;
   readonly limit: number | string | null;
   readonly max?: number;
@@ -29,7 +31,7 @@ export class GaaraError extends Error {
   readonly command_id: string | null;
 }
 
-export type PauseMode = "instant" | "standby" | "always-on";
+export type PauseMode = "standby" | "always-on";
 export interface PauseOptions {
   mode?: PauseMode | "always";
   idleMinutes?: number;
@@ -50,6 +52,8 @@ export interface CreateOptions extends PauseOptions {
   internet?: boolean;
   /** With false, the gaara command inside the new sandbox isn't signed in. */
   gaaraSignIn?: boolean;
+  /** Seconds until the sandbox stops, at least 60. It keeps its files. null turns this off. Omit to let Gaara choose. */
+  autoStop?: number | null;
 }
 
 export interface SandboxInfo {
@@ -66,6 +70,14 @@ export interface SandboxInfo {
   charged_since?: number | string | null;
   queue_position?: number | null;
   stop_reason?: string | null;
+  auto_stop?: number | null;
+  run_until?: string | null;
+  pause_reason?: string | null;
+  stops_at?: string | null;
+  stops_in?: number | null;
+  stopped_at?: string | null;
+  ends_at?: string | null;
+  ends_in?: number | null;
   can_restart?: boolean;
   user?: "gaara" | "root";
   id: string;
@@ -108,6 +120,17 @@ export class Sandbox {
   readonly queuePosition?: number | null;
   readonly stopReason?: string | null;
   readonly canRestart?: boolean;
+  /** Seconds that each start gives, or null if the sandbox doesn't stop by itself. */
+  readonly autoStop?: number | null;
+  readonly runUntil?: string | null;
+  readonly pauseReason?: string | null;
+  readonly stopsAt?: string | null;
+  /** Seconds left when this information was read. Read again with client.get(). */
+  readonly stopsIn?: number | null;
+  readonly stoppedAt?: string | null;
+  /** From then on the sandbox can't run, and it is deleted with its files. Nothing moves this time. */
+  readonly endsAt?: string | null;
+  readonly endsIn?: number | null;
   readonly mode?: PauseMode;
   readonly idleMinutes?: number;
   readonly expiresAt?: string | null;
@@ -142,6 +165,12 @@ export class Sandbox {
    * Labels and time limits are not inherited. */
   fork(options?: ForkOptions): Promise<Sandbox>;
   wake(): Promise<SandboxInfo>;
+  /** Adds seconds to the time until this sandbox stops, at least 60. A stopped one starts again with this time and
+   * costs money. extended_by is the seconds that were really added: fewer at the end of the sandbox,
+   * and 0 if it doesn't stop by itself. */
+  extend(seconds: number): Promise<SandboxInfo & { extended_by?: number; cut_to_end?: boolean; started?: boolean; repeated?: boolean; message?: string }>;
+  /** Starts a stopped sandbox with its own autoStop. It costs money while it runs. */
+  start(): Promise<SandboxInfo>;
   /** Deletes the sandbox and its files for good. If its server doesn't answer right now, the result has
    * deletion: "waiting". The sandbox is off your list, and its files are deleted when the server is back. */
   delete(): Promise<{ ok: boolean; deletion?: string; message?: string }>;

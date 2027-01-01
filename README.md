@@ -66,5 +66,5 @@ Questions and faults go into the issues. Send security problems to contact@raeth
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Only `harbor.py` and `_harbor_guest.py` in `python/gaara_sh` are under the Apache License 2.0,
+MIT, see [LICENSE](LICENSE). Only `harbor.py` and the `_harbor*.py` files in `python/gaara_sh` are under the Apache License 2.0,
 see [LICENSE-APACHE](LICENSE-APACHE).
