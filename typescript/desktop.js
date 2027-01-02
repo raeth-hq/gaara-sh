@@ -8,9 +8,11 @@ const positive = n => Number.isSafeInteger(n) && n > 0;
 const invalid = () => new GaaraError("invalid_request", "Check the desktop action and its arguments.");
 const uncertain = code => new GaaraError(code, "The desktop action may have happened. Check the desktop before trying again.");
 
-function settings({ format = "png", max_width = 1280, max_height = 720, ...extra } = {}) {
-  if (Object.keys(extra).length || !["png", "jpeg"].includes(format) ||
-      !positive(max_width) || !positive(max_height)) throw invalid();
+function settings(options = {}) {
+  if (options === null || typeof options !== "object" || Array.isArray(options) ||
+      Object.keys(options).some(key => !["format", "max_width", "max_height"].includes(key))) throw invalid();
+  const { format = "png", max_width = 1280, max_height = 720 } = options;
+  if (!["png", "jpeg"].includes(format) || !positive(max_width) || !positive(max_height)) throw invalid();
   return { format, max_width, max_height };
 }
 
