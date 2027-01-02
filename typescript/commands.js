@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import timers from "node:timers/promises";
 import { GaaraError } from "./index.js";
-import { environment, requireFeature } from "./create-options.js";
+import { environment, requireFeature, waking } from "./create-options.js";
 import { Input, wrap } from "./input.js";
 
 const collection = "/commands";
@@ -56,7 +56,7 @@ async function call(request, method, path, body, poll = false) {
   let until = stopping ? performance.now() + 120000 : undefined;
   for (let attempt = 0; ; attempt++) {
     try {
-      const deadline = stopping ? Math.min(until, performance.now() + 60000) : undefined;
+      const deadline = stopping ? Math.min(until, performance.now() + waking) : undefined;
       return await request(method, path, { body, command: true, deadline, replay: !poll });
     } catch (error) {
       if (["output_lost", "outcome_unknown"].includes(error.code)) throw named(error, id);

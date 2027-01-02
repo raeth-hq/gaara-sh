@@ -2,6 +2,12 @@
 
 Both packages have the same version number.
 
+## 0.2.8
+
+- A paused sandbox can take longer to wake. Requests now wait up to 95 seconds for an answer instead of 60, and file transfers up to 95 seconds instead of 45, plus the time for the data. A limit that you set stays as it is.
+- If starting, extending, a snapshot or a copy gets no answer, the package asks again with the same key until this time is over, so the work is done only once. Before, it stopped after three tries.
+- If your account has no credit left, the error shows what the service says. The error codes stay the same.
+
 ## 0.2.7
 
 - A sandbox can stop by itself and keep its files: `auto_stop` in Python, `autoStop` in TypeScript, for `create()` and `fork()`. `extend()` adds time, and `start()` starts a stopped sandbox again.

@@ -12,7 +12,7 @@ Create an API key in the [Gaara dashboard](https://app.gaara.sh) and set
 
 ## Run a command
 
-If a busy server asks you to retry within 20 seconds, the SDK retries sandbox creation and copies for up to one minute or until your request deadline, whichever comes first.
+If a busy server asks you to retry within 20 seconds, the SDK retries sandbox creation and copies for up to 95 seconds or until your request deadline, whichever comes first.
 
 A running sandbox costs credit. Run each example separately. Pausing preserves
 files. Deleting a sandbox removes its files.
@@ -261,6 +261,17 @@ environment. A sandbox ID works in every environment you can see.
 The error `environment_not_found` means that the workspace has no environment
 with this name. If you choose one but environments aren't available for your
 account yet, every call ends with `not_supported`.
+
+## Changes in 0.2.8
+
+- A paused sandbox can take longer to wake. Requests now wait up to 95 seconds for an answer instead of 60.
+  File transfers wait up to 95 seconds instead of 45, plus the time for the data. A limit that you set stays
+  as it is.
+- If starting, extending, a snapshot or a copy gets no answer, the SDK asks again with the same key until this
+  time is over, so the work is done only once. Before, it stopped after three tries.
+- If your account has no credit left, the error now shows what the service says. If the service gives no
+  reason, it says that the sandbox ran out of credit or that you don't have enough credit to start it. The
+  error codes stay the same.
 
 ## Changes in 0.2.7
 

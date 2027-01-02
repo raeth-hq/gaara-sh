@@ -21,18 +21,20 @@ _CLIENT = {"Gaara-Client": "python", "Gaara-Knows": "two-modes"}
 _LOST_CREATE = "The sandbox may have been created. Check with client.list() before trying again."
 _STARTING = "The sandbox is still starting. Get it later with its ID, don't create a second one."
 _UNSET: Any = object()
+# How many seconds a request waits whose sandbox may have to wake first. That is a little longer than the service
+# itself takes, so its answer comes first. Reading the settings wakes nothing.
+_WAKING = 95
+_READING = 60
 _REASONS = {
     "sandbox_queued": "This new sandbox is still in line. Use delete() to leave the line.",
     "environment_not_found": "This environment doesn't exist in the workspace of your API key.",
     "key_no_right": "This API key can't do that. Create one with more permissions in the dashboard.",
-    "low_credit": "Add credit before starting a sandbox.",
     "sandbox_stopped": "This sandbox is stopped.",
     "cannot_pause": "This sandbox cannot be paused.",
     "state_change_limit": "Too many changes to this sandbox. Wait a moment and try again.",
     "command_record_limit": "This sandbox has reached 100,000 commands. Create a new sandbox to run more.",
     "network_blocked": "Internet access isn't turned on for this account.",
     "permission_denied": "The sandbox account does not have permission to access this file.",
-    "vm_paused_no_credit": "The command stopped because your sandbox ran out of credit. Add credit and run a new command.",
     "not_ready": "The sandbox is not ready yet. Try again in a few seconds.",
     "output_lost": "The command ran, but its output couldn't be delivered. It may be too large or not plain text. "
                    "Write it to a file and download the file.",
@@ -46,7 +48,13 @@ _STOPPED = {
                        "Start it again, then check before you run the command again.",
 }
 _NO_OUTPUT_YET = "The command ran or may still be running, but its output isn't available yet."
+# The service says what an account can do without credit. These words are for an answer without its sentence.
+_CREDIT = {
+    "low_credit": "You don't have enough credit to start this sandbox.",
+    "vm_paused_no_credit": "The command stopped because your sandbox ran out of credit. Choose a plan and run a new command.",
+}
 _FALLBACK = {
+    **_CREDIT,
     "plan_required": "You need a plan to start a sandbox.",
     "start_limit": "The account has reached its start limit.",
     "name_taken": "A sandbox with this name already exists. Choose another name.",
@@ -238,7 +246,7 @@ def _read(response, binary, deadline, connection, max_bytes):
             raise _large() if binary else _unexpected()
         parts.append(chunk)
         if binary:
-            deadline = time.monotonic() + 45
+            deadline = time.monotonic() + _WAKING
     if length is not None and size != length:
         raise http.client.IncompleteRead(b"", length - size)
     data = b"".join(parts)
@@ -352,7 +360,7 @@ class Gaara:
                  snapshots=False, sensitive=False, flight=None):
         # A flight lets a copy stop its requests and hear when to slow down.
         if deadline is None:
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + (_READING if config else _WAKING)
         authenticate = not config or config == "create"
         if authenticate and not self._key:
             raise GaaraError("not_logged_in", "Supply an API key or set GAARA_API_KEY.")
@@ -389,7 +397,7 @@ class Gaara:
             # per 32 KiB and keep this budget separate from readiness retries.
             # Pieces of one copy share a slow connection.
             rate = 24000 / flight.share if flight else 32768
-            budget = 45 + math.ceil(len(body or b"") / rate) if binary else remaining
+            budget = _WAKING + math.ceil(len(body or b"") / rate) if binary else remaining
             if create_key is not None:
                 # Limit each copy attempt separately from the total retry budget.
                 budget = min(20, budget)
@@ -567,7 +575,7 @@ class Gaara:
         """
         from . import _create_options, mode as pause
 
-        deadline = min(time.monotonic() + 60, _deadline if _deadline is not None else math.inf)
+        deadline = min(time.monotonic() + _WAKING, _deadline if _deadline is not None else math.inf)
         body = {k: v for k, v in (("name", name), ("size", size)) if v is not None}
         if not all(isinstance(value, str) for value in body.values()):
             raise _invalid("Supply a name and size as text.")
@@ -591,8 +599,8 @@ class Gaara:
             _create_options.confirm(self, data, settings)
             if "mode" in data:
                 pause.verify(data, asked, name)
-            # The order may have used up its minute. Unless the caller gave a limit, the start gets a minute of its own.
-            end = time.monotonic() + 60 if _deadline is None else _deadline
+            # The order may have used up its time. Unless the caller gave a limit, the start gets as much again.
+            end = time.monotonic() + _WAKING if _deadline is None else _deadline
             info = self._ready(data, end, settings=settings)
             pause.verify(info, asked, name)
             return Sandbox(self, info)
@@ -621,7 +629,7 @@ class Gaara:
     def get(self, name_or_id: str) -> Sandbox:
         if not isinstance(name_or_id, str) or not name_or_id:
             raise _invalid("Supply a sandbox name or ID.")
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + _WAKING
         identifier = name_or_id
         if not _ID.fullmatch(identifier):
             boxes = self.list()
@@ -884,7 +892,7 @@ class Sandbox:
         """
         if internet is not _UNSET and type(internet) is not bool:
             raise _invalid("Use true or false for internet.")
-        deadline = min(time.monotonic() + 60, _deadline if _deadline is not None else math.inf)
+        deadline = min(time.monotonic() + _WAKING, _deadline if _deadline is not None else math.inf)
         return Sandbox(self._client, self._client.snapshots._fork(
             self.id, name, timeout, idle_timeout, None if internet is _UNSET else internet, deadline,
             gaara_sign_in, auto_stop))
@@ -901,7 +909,7 @@ class Sandbox:
         return data
 
     def wake(self) -> dict[str, Any]:
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + _WAKING
         data = self._invoke("POST", "/wake", deadline=deadline)
         if data.get("id") != self.id:
             raise _unexpected()
@@ -925,7 +933,7 @@ class Sandbox:
         """
         if type(seconds) is not int or seconds < 60:
             raise _invalid("Use a whole number of at least 60 seconds.")
-        data = self._order("extend", {"seconds": seconds}, time.monotonic() + 60, "The time may have been added.")
+        data = self._order("extend", {"seconds": seconds}, time.monotonic() + _WAKING, "The time may have been added.")
         # These describe the order and not the sandbox.
         self.info = {k: v for k, v in data.items()
                      if k not in ("extended_by", "cut_to_end", "started", "repeated", "message")}
@@ -933,7 +941,7 @@ class Sandbox:
 
     def start(self) -> dict[str, Any]:
         """Start a stopped sandbox with its own auto_stop. It costs money while it runs."""
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + _WAKING
         data = self._order("start", {}, deadline, "The sandbox may be running and costing money.")
         self.info = self._client._ready(data, deadline)
         return self.info

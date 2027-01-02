@@ -453,9 +453,9 @@ test("command env field and safe error", async () => {
   await assert.rejects(b.process.executeCommand("true", undefined, { X: "private" }),
     e => e instanceof Forbidden && /credit/.test(e.message) && !e.message.includes("private"));
   // The package has checked this sentence of the service.
-  b._box.commands.start = async () => { throw Object.assign(new GaaraError("no_credit", "Add credit before running another command."), { [told]: true }); };
+  b._box.commands.start = async () => { throw Object.assign(new GaaraError("no_credit", "Choose a plan before running another command."), { [told]: true }); };
   await assert.rejects(b.process.executeCommand("true", undefined, { X: "private" }),
-    e => e instanceof Forbidden && e.message === "Add credit before running another command.");
+    e => e instanceof Forbidden && e.message === "Choose a plan before running another command.");
 });
 test("a missing environment is no finished deletion, and a limited key is named", async () => {
   const f = fixture(["command_env"]);

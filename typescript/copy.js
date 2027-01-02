@@ -12,7 +12,7 @@ const WIDE = 2 * 720 * 1024; // One command reply, half on stdout and half on st
 const PIECES = 4; // Raw requests at a time, on a server that takes several for one sandbox.
 const TOGETHER = 500000000; // Up to here, all pieces wait next to the finished file if there is room.
 const BLOCKS = 6; // Commands at a time, for a private file of root and for a sandbox without room.
-const QUICK = 2000; // Milliseconds. A reply has 60 seconds, also on a slow line.
+const QUICK = 2000; // Milliseconds. A reply has 95 seconds, also on a slow line.
 const lost = error => error.command_id != null || ["server_unreachable", "timeout", "server_error"].includes(error.code);
 const changing = ["put", "push", "move", "remove", "mkdir", "chmod"];
 

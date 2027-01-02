@@ -1,5 +1,9 @@
 import { GaaraError } from "./index.js";
 
+// How long a request waits whose sandbox may have to wake first. That is a little longer than the service
+// itself takes, so its answer comes first. Reading the settings wakes nothing.
+export const waking = 95000;
+export const reading = 60000;
 // Internal operation deadline from the CPU client. The public timeout is a VM lifetime.
 export const operationDeadline = Symbol("operationDeadline");
 export const accountConfig = Symbol("accountConfig");

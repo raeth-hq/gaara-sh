@@ -33,7 +33,7 @@ LATER = "The command ran or may still be running, but its output isn't available
 CHANGED = "The sandbox may have changed. Check the destination before retrying."
 SILENT = "The answer from the sandbox didn't arrive. Try again in a moment."
 GENERIC = "Gaara returned an unexpected response."
-NO_CREDIT = "The command stopped because your sandbox ran out of credit. Add credit and run a new command."
+NO_CREDIT = "The command stopped because your sandbox ran out of credit. Choose a plan and run a new command."
 RETIRED = dict(code="vm_paused_no_credit", trial=True, plans=True, ways=["upgrade"])
 # How the server answers a command in the sandbox of that name.
 ANSWERS = dict(

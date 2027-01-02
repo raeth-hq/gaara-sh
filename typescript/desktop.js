@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { GaaraError } from "./index.js";
+import { reading, waking } from "./create-options.js";
 
 const path = "/desktop/actions";
 const limit = 8 * 1024 ** 2;
@@ -46,8 +47,8 @@ export class Desktop {
   async #send(body, after) {
     const options = after === undefined ? undefined : settings(after);
     if (options) body.picture = options;
-    const deadline = performance.now() + 60000;
-    const features = (await this.#config(deadline))?.features;
+    const deadline = performance.now() + waking;
+    const features = (await this.#config(performance.now() + reading))?.features;
     if (!Array.isArray(features) || !features.includes("desktop")) {
       throw new GaaraError("not_supported", "This server doesn't support the desktop.");
     }

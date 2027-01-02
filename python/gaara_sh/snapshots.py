@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from . import _create_options as creation, mode as pause
-from .client import GaaraError, _invalid, _route, _unexpected
+from .client import _WAKING, GaaraError, _invalid, _route, _unexpected
 
 
 def _text(value):
@@ -66,7 +66,7 @@ def _request(client, method, path, body=None, *, deadline=None, lost=None):
     key = str(uuid.uuid4()) if create else None
     started = time.monotonic()
     if deadline is None:
-        deadline = started + 60
+        deadline = started + _WAKING
     cuts = 0
     while True:
         try:
@@ -87,8 +87,10 @@ def _request(client, method, path, body=None, *, deadline=None, lost=None):
                 if (not create or getattr(error, "retryable", None) is False
                         or error.code not in ("server_error", "server_unreachable", "timeout")):
                     raise
-                cuts += 1
-                delay = 0.2 * cuts
+                # A silent try may still be working. The same key gets its result, until the time is over.
+                silent = error.code == "timeout"
+                cuts += not silent
+                delay = 0.2 * (1 if silent else cuts)
                 if cuts > 2 or time.monotonic() + delay >= deadline:
                     if lost:
                         raise GaaraError(error.code, lost) from None

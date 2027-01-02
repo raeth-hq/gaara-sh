@@ -9,7 +9,7 @@ import uuid
 from functools import partial
 from typing import Any, Iterator, Optional, Union
 
-from .client import _FALLBACK, GaaraError, _encode, _invalid, _unexpected, _valid_id
+from .client import _FALLBACK, _WAKING, GaaraError, _encode, _invalid, _unexpected, _valid_id
 from . import _create_options, _input
 
 _COLLECTION = "/commands"
@@ -66,7 +66,7 @@ def _call(invoke, method, path, body=None, *, poll=False):
     attempt = 0
     while True:
         try:
-            deadline = min(until, time.monotonic() + 60) if stopping else None
+            deadline = min(until, time.monotonic() + _WAKING) if stopping else None
             return invoke(method, path, body, command=True, deadline=deadline, replay=not poll)
         except GaaraError as error:
             if error.code in ("output_lost", "outcome_unknown"):

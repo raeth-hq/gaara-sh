@@ -76,7 +76,7 @@ async function fixture(t, python) {
       if (clickAttempts.length <= 2) {
         const busy = clickAttempts.length === 1;
         res.setHeader("Retry-After", "0.1");
-        return send({ code: busy ? "sandbox_busy" : "not_ready", retry_after: 90 }, busy ? 409 : 503);
+        return send({ code: busy ? "sandbox_busy" : "not_ready", retry_after: 180 }, busy ? 409 : 503);
       }
     }
     const n = ++posts;
@@ -91,10 +91,10 @@ async function fixture(t, python) {
       if (n === 17) return res.destroy();
       if (n === 18) return res.end("{" + privateText);
       const code = ({ 14: "invalid_request", 15: "desktop_busy", 16: "new_code", 19: "desktop_starting" })[n];
-      return send({ code, retry_after_ms: 90000, error: privateText }, 400);
+      return send({ code, retry_after_ms: 180000, error: privateText }, 400);
     }
     if (n === 20) return send({ picture: { ...picture, data: png + "!" } });
-    if (n === 21) return send({ code: "sandbox_busy", retry_after: 90 }, 409);
+    if (n === 21) return send({ code: "sandbox_busy", retry_after: 180 }, 409);
     if (n >= 22) {
       assert.deepEqual(body, { action: "windows" });
       return send([{}, { windows: null }, { windows: ["Editor", { id: 1 }] }][n - 22]);

@@ -18,14 +18,12 @@ const reasons = new Map([
   ["sandbox_queued", "This new sandbox is still in line. Use delete() to leave the line."],
   ["environment_not_found", "This environment doesn't exist in the workspace of your API key."],
   ["key_no_right", "This API key can't do that. Create one with more permissions in the dashboard."],
-  ["low_credit", "Add credit before starting a sandbox."],
   ["sandbox_stopped", "This sandbox is stopped."],
   ["cannot_pause", "This sandbox cannot be paused."],
   ["state_change_limit", "Too many changes to this sandbox. Wait a moment and try again."],
   ["command_record_limit", "This sandbox has reached 100,000 commands. Create a new sandbox to run more."],
   ["network_blocked", "Internet access isn't turned on for this account."],
   ["permission_denied", "The sandbox account does not have permission to access this file."],
-  ["vm_paused_no_credit", "The command stopped because your sandbox ran out of credit. Add credit and run a new command."],
   ["not_ready", "The sandbox is not ready yet. Try again in a few seconds."],
   ["output_lost", "The command ran, but its output couldn't be delivered. It may be too large or not plain text. " +
     "Write it to a file and download the file."],
@@ -37,7 +35,13 @@ const stopped = {
   outcome_unknown: "The sandbox stopped while the command ran. Start it again, then check before you run the command again.",
 };
 const noOutputYet = "The command ran or may still be running, but its output isn't available yet.";
+// The service says what an account can do without credit. These words are for an answer without its sentence.
+const credit = [
+  ["low_credit", "You don't have enough credit to start this sandbox."],
+  ["vm_paused_no_credit", "The command stopped because your sandbox ran out of credit. Choose a plan and run a new command."],
+];
 const fallback = new Map([
+  ...credit,
   ["plan_required", "You need a plan to start a sandbox."],
   ["start_limit", "The account has reached its start limit."],
   ["name_taken", "A sandbox with this name already exists. Choose another name."],
@@ -269,9 +273,9 @@ class Transport {
     return { "Gaara-Environment": this.#environment };
   }
 
-  async request(method, path, { body, binary = false, createKey, create = !!createKey, deadline = performance.now() + 60000,
+  async request(method, path, { body, binary = false, createKey, create = !!createKey,
     signal, slow, share, replay = true, command = false, maxJson = maxFile, config = false, snapshots = false,
-    sensitive = false } = {}) {
+    sensitive = false, deadline = performance.now() + (config ? creation.reading : creation.waking) } = {}) {
     const authenticate = !config || config === "create";
     if (authenticate && !this.#key) throw new GaaraError("not_logged_in", "Supply an API key or set GAARA_API_KEY.");
     const headers = { ...client, "Accept-Encoding": "identity" };
@@ -302,7 +306,7 @@ class Transport {
       const started = performance.now();
       // Pieces of one copy share a slow connection.
       const rate = share ? 24000 / share : 32768;
-      const budget = binary ? 45000 + Math.ceil((body?.byteLength ?? 0) / rate) * 1000 :
+      const budget = binary ? creation.waking + Math.ceil((body?.byteLength ?? 0) / rate) * 1000 :
         createKey ? Math.min(remaining, 20000) : remaining;
       const timer = setTimeout(() => controller.abort(), Math.ceil(budget));
       let error, busy = false, refused = false;
@@ -465,7 +469,7 @@ export class Gaara {
     const { mode, idleMinutes, signal } = options;
     signal?.throwIfAborted();
     const limit = options[creation.operationDeadline] ?? Infinity;
-    const deadline = Math.min(performance.now() + 60000, limit);
+    const deadline = Math.min(performance.now() + creation.waking, limit);
     const asked = mode === undefined && idleMinutes === undefined ? undefined :
       pause.setting(mode === undefined ? "standby" : mode, idleMinutes); // Only standby has idle minutes.
     const settings = { ...creation.settings(options), ...creation.autoStop(options.autoStop) };
@@ -482,8 +486,8 @@ export class Gaara {
     try {
       await creation.confirm(this.#transport, data, settings);
       if (data.mode !== undefined) pause.verify(data, asked, name);
-      // The order may have used up its minute. Unless the caller gave a limit, the start gets a minute of its own.
-      const end = limit < Infinity ? limit : performance.now() + 60000;
+      // The order may have used up its time. Unless the caller gave a limit, the start gets as much again.
+      const end = limit < Infinity ? limit : performance.now() + creation.waking;
       const info = await this.#transport.ready(data, end, false, settings);
       pause.verify(info, asked, name);
       return new Sandbox(this.#transport, info);
@@ -510,7 +514,7 @@ export class Gaara {
 
   async get(nameOrId) {
     if (typeof nameOrId !== "string" || !nameOrId) throw invalid("Supply a sandbox name or ID.");
-    const deadline = performance.now() + 60000;
+    const deadline = performance.now() + creation.waking;
     let id = nameOrId;
     if (!/^(?:sbx_[\w-]+|[a-f0-9]{12}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/i.test(id)) {
       const boxes = await this.list();
@@ -558,7 +562,7 @@ export class Sandbox {
     const request = (method, path, options) => transport.request(method, route(info.id) + path, options);
     this.commands = new Commands(request);
     this.files = new Files(request, this.commands, () => transport.parallelFiles());
-    this.desktop = new Desktop(request, deadline => transport.config(deadline), reasons);
+    this.desktop = new Desktop(request, deadline => transport.config(deadline), new Map([...reasons, ...credit]));
   }
   get id() { return this.info.id; }
   get name() { return this.info.name; }
@@ -690,7 +694,7 @@ export class Sandbox {
   }
 
   async wake() {
-    const deadline = performance.now() + 60000;
+    const deadline = performance.now() + creation.waking;
     const data = await this.#transport.request("POST", route(this.id) + "/wake", { deadline });
     if (data.id !== this.id) throw serverError();
     this.info = await this.#transport.ready(data, deadline);
@@ -711,7 +715,7 @@ export class Sandbox {
    * and 0 if it doesn't stop by itself. */
   async extend(seconds) {
     if (!Number.isInteger(seconds) || seconds < 60) throw invalid("Use a whole number of at least 60 seconds.");
-    const data = await this.#order("extend", { seconds }, performance.now() + 60000, "The time may have been added.");
+    const data = await this.#order("extend", { seconds }, performance.now() + creation.waking, "The time may have been added.");
     // These describe the order and not the sandbox.
     this.info = { ...data };
     for (const key of ["extended_by", "cut_to_end", "started", "repeated", "message"]) delete this.info[key];
@@ -720,7 +724,7 @@ export class Sandbox {
 
   /** Starts a stopped sandbox with its own autoStop. It costs money while it runs. */
   async start() {
-    const deadline = performance.now() + 60000;
+    const deadline = performance.now() + creation.waking;
     const data = await this.#order("start", {}, deadline, "The sandbox may be running and costing money.");
     this.info = await this.#transport.ready(data, deadline);
     return this.info;

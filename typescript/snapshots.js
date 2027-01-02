@@ -57,7 +57,7 @@ function lost(snapshot, code = "server_error") {
 
 async function retryPending(request, end = Infinity, signal) {
   const started = performance.now();
-  let deadline = Math.min(end, started + 60000);
+  let deadline = Math.min(end, started + creation.waking);
   for (;;) {
     try {
       return await request(deadline);
@@ -83,7 +83,8 @@ export function post(transport, path, body, end, signal, unsure) {
         return result;
       } catch (error) {
         if (signal?.aborted || error.retryable === false || !["server_error", "server_unreachable", "timeout"].includes(error.code)) throw error;
-        const delay = 200 * ++cuts;
+        // A silent try may still be working. The same key gets its result, until the time is over.
+        const delay = 200 * (error.code === "timeout" ? 1 : ++cuts);
         if (cuts > 2 || performance.now() + delay >= deadline) {
           throw unsure ? new GaaraError(error.code, unsure) : lost(path.endsWith("/snapshots"), error.code);
         }
@@ -214,7 +215,7 @@ export async function fork(transport, id, options = {}) {
   }
   const { signal } = options;
   signal?.throwIfAborted();
-  const deadline = Math.min(performance.now() + 60000, options[creation.operationDeadline] ?? Infinity);
+  const deadline = Math.min(performance.now() + creation.waking, options[creation.operationDeadline] ?? Infinity);
   const name = options.name === undefined ? undefined : nameOf(options.name);
   const settings = { ...creation.settings(options), ...creation.autoStop(options.autoStop) };
   await available(transport, "fork", settings);

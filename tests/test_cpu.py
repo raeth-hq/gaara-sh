@@ -932,12 +932,12 @@ class Examples(unittest.TestCase):
             self.assertNotIn("private", str(caught.exception))
 
         # The package has checked this sentence of the service.
-        error = sdk.GaaraError("no_credit", "Add credit before running another command.")
+        error = sdk.GaaraError("no_credit", "Choose a plan before running another command.")
         error._told = True
         with patch.object(box._box.commands, "start", side_effect=error):
             with self.assertRaises(sdk.GaaraForbiddenError) as caught:
                 box.process.exec("true", env={"A": "private"})
-        self.assertEqual(str(caught.exception), "Add credit before running another command.")
+        self.assertEqual(str(caught.exception), "Choose a plan before running another command.")
 
     def test_a_missing_environment_is_no_finished_deletion(self):
         box = self.client.create()

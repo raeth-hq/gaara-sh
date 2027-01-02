@@ -59,7 +59,7 @@ try {
   if (["plan", "minute", "hour"].includes(scenario)) {
     console.log(JSON.stringify({ error: error.code, message: error.message, kind: error.name,
       reason: error.reason, window: error.window, limit: error.limit, delay: error.retry_after }));
-  } else if (late) console.log(JSON.stringify({ error: error.code, id: error.sandbox_id, message: error.message, brief: longest <= 60000 }));
+  } else if (late) console.log(JSON.stringify({ error: error.code, id: error.sandbox_id, message: error.message, brief: longest <= 95000 }));
   else console.log(JSON.stringify({ error: error.name === "AbortError" ? "aborted" : error.code,
     delay: error.retry_after ?? null }));
 }

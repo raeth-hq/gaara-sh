@@ -65,7 +65,7 @@ class Handler(BaseHTTPRequestHandler):
                                    window=server.scenario, **extra), 429, "0.06" if server.scenario == "starts" else "900")
         if server.scenario == "cut" and attempt == 2:
             return  # A lost reply after a busy refusal must not enable unguarded replay.
-        if attempt <= 2 and server.scenario != "gone" or server.scenario == "budget" and attempt <= 4:
+        if attempt <= 2 and server.scenario != "gone" or server.scenario == "budget" and attempt <= 6:
             delay = {"absent": None, "long": "60", "invalid": "later", "short": "10", "abort": "20",
                      "config": "10", "budget": "20", "starting": "20", "patient": "20"}.get(server.scenario, "0.05")
             status = 409 if server.scenario == "wrong-status" else 429 if attempt == 1 else 503
@@ -120,7 +120,7 @@ def python_case(operation, scenario):
                 return dict(error=error.code, message=error.message, kind=type(error).__name__,
                             reason=error.reason, window=error.window, limit=error.limit, delay=error.retry_after)
             if scenario in LATE:
-                return dict(error=error.code, id=error.sandbox_id, message=error.message, brief=longest <= 60)
+                return dict(error=error.code, id=error.sandbox_id, message=error.message, brief=longest <= 95)
             return dict(error=error.code, delay=error.retry_after)
 
 
@@ -188,7 +188,7 @@ class Busy(unittest.TestCase):
     def test_budget(self):
         for op in OPS:
             with self.subTest(op=op):
-                self.exercise(op, "budget", dict(error="server_busy", delay=20), 3)
+                self.exercise(op, "budget", dict(error="server_busy", delay=20), 3 if op.startswith("cpu") else 5)
 
     def test_large_delay(self):
         for op in OPS:
@@ -211,12 +211,13 @@ class Busy(unittest.TestCase):
         self.exercise("create", "other", dict(error="capacity", delay=0.05), 1)
 
     def test_still_starting(self):
-        """The order takes 40 seconds, then each look 10. The start has 60 seconds, or what a caller's limit leaves.
+        """The order takes 40 seconds, then each look 10. A new sandbox has 95 seconds to start and a copy 60,
+        or what a caller's limit leaves.
 
-        One request never waits longer than 60 seconds, also when the caller's limit is longer.
+        One request never waits longer than 95 seconds, also when the caller's limit is longer.
         """
         text = "The sandbox is still starting. Get it later with its ID, don't create a second one."
-        for op, scenario, looks in [(op, "starting", 1 if op == "cpu-create" else 5) for op in OPS] + [("cpu-create", "patient", 25)]:
+        for op, scenario, looks in [(op, "starting", {"cpu-create": 1, "create": 9}.get(op, 5)) for op in OPS] + [("cpu-create", "patient", 25)]:
             with self.subTest(op=op, scenario=scenario):
                 message = text + " Its ID is sbx_copy." * op.startswith("cpu")
                 self.exercise(op, scenario, dict(error="timeout", id="sbx_copy", message=message, brief=True), 3)
