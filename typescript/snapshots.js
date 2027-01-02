@@ -45,6 +45,7 @@ async function available(transport, word, settings = {}) {
   if (creation.timed(settings) && !config.features.includes("lifetime")) {
     throw new GaaraError("not_supported", "This server doesn't support sandbox time limits. No sandbox was created.");
   }
+  creation.checkAutoStop(config, settings);
   return config;
 }
 
@@ -56,7 +57,7 @@ function lost(snapshot, code = "server_error") {
 
 async function retryPending(request, end = Infinity, signal) {
   const started = performance.now();
-  let deadline = Math.min(end, started + 60000);
+  let deadline = Math.min(end, started + creation.waking);
   for (;;) {
     try {
       return await request(deadline);
@@ -71,7 +72,7 @@ async function retryPending(request, end = Infinity, signal) {
 }
 
 // A retry always reuses both the key and the resolved source, even for a named snapshot.
-function post(transport, path, body, end, signal) {
+export function post(transport, path, body, end, signal, unsure) {
   const createKey = randomUUID();
   let cuts = 0;
   return retryPending(async deadline => {
@@ -82,8 +83,11 @@ function post(transport, path, body, end, signal) {
         return result;
       } catch (error) {
         if (signal?.aborted || error.retryable === false || !["server_error", "server_unreachable", "timeout"].includes(error.code)) throw error;
-        const delay = 200 * ++cuts;
-        if (cuts > 2 || performance.now() + delay >= deadline) throw lost(path.endsWith("/snapshots"), error.code);
+        // A silent try may still be working. The same key gets its result, until the time is over.
+        const delay = 200 * (error.code === "timeout" ? 1 : ++cuts);
+        if (cuts > 2 || performance.now() + delay >= deadline) {
+          throw unsure ? new GaaraError(error.code, unsure) : lost(path.endsWith("/snapshots"), error.code);
+        }
         await sleep(delay, undefined, { signal });
       }
     }
@@ -190,8 +194,7 @@ async function finish(transport, data, originalId, reported, expected, settings,
     pause.verify(info, asked, data.name);
     return info;
   } catch (error) {
-    if (error instanceof GaaraError) error.sandbox_id = data.id;
-    throw error;
+    throw creation.unusable(error, data);
   }
 }
 
@@ -207,14 +210,14 @@ export async function restore(transport, reference, options, asked, settings, de
 
 export async function fork(transport, id, options = {}) {
   if (!options || typeof options !== "object" || Array.isArray(options) ||
-      Object.keys(options).some(k => !["name", "timeout", "idleTimeout", "internet", "gaaraSignIn", "signal"].includes(k))) {
+      Object.keys(options).some(k => !["name", "timeout", "idleTimeout", "internet", "gaaraSignIn", "autoStop", "signal"].includes(k))) {
     throw invalid("Check the sandbox fork options.");
   }
   const { signal } = options;
   signal?.throwIfAborted();
-  const deadline = Math.min(performance.now() + 60000, options[creation.operationDeadline] ?? Infinity);
+  const deadline = Math.min(performance.now() + creation.waking, options[creation.operationDeadline] ?? Infinity);
   const name = options.name === undefined ? undefined : nameOf(options.name);
-  const settings = creation.settings(options);
+  const settings = { ...creation.settings(options), ...creation.autoStop(options.autoStop) };
   await available(transport, "fork", settings);
   const data = await post(transport, route(id) + "/fork", { name, ...settings }, deadline, signal);
   // Check the POST and every readiness response against the original pair of IDs.
@@ -223,7 +226,6 @@ export async function fork(transport, id, options = {}) {
     await verify(data);
     return await transport.ready(data, performance.now() + 60000, false, undefined, verify);
   } catch (error) {
-    if (error instanceof GaaraError) error.sandbox_id = data.id;
-    throw error;
+    throw creation.unusable(error, data);
   }
 }

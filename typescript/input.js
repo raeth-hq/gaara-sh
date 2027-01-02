@@ -2,12 +2,15 @@ import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import timers from "node:timers/promises";
 import { GaaraError } from "./index.js";
+import { scripts } from "./create-options.js";
 
 const helper = readFileSync(new URL("./input-guest.py", import.meta.url), "utf8");
 const sender = helper.split("# Runner")[0];
+scripts.add(helper).add(sender);
 const idPattern = /^in-([pt])([gr])-[a-f0-9]{32}$/;
 const retryable = new Set(["server_error", "server_unreachable", "timeout", "server_busy", "not_ready",
   "sandbox_busy", "too_many_requests", "rate_limited"]);
+const canRetry = error => error.retryable !== false && retryable.has(error.code);
 const chunkSize = 18000;
 const invalid = message => new GaaraError("invalid_request", message);
 const closed = () => new GaaraError("input_closed", "The command input is closed.");
@@ -86,13 +89,27 @@ export class Input {
     return this.#request("POST", "/exec", { body, command: true, replay: false, deadline });
   }
 
+  async #running(deadline) {
+    const poll = "/commands/" + this.#id + "?stdout=0&stderr=0&wait=0";
+    const job = await this.#request("GET", poll, { command: true, replay: false, deadline });
+    return job.command_id === this.#id && job.state === "running";
+  }
+
+  async #retryOpen(until) {
+    if (!this.#fresh) return false;
+    try {
+      return await this.#running(Math.min(until, performance.now() + 10000));
+    } catch (error) {
+      if (canRetry(error)) return true;
+      throw new GaaraError(error.code, "Could not send command input.");
+    }
+  }
+
   async beat() {
     if (!this.#timer || this.#busy || this.#beating) return;
     this.#beating = true;
     try {
-      const poll = "/commands/" + this.#id + "?stdout=0&stderr=0&wait=0";
-      const job = await this.#request("GET", poll, { command: true, replay: false, deadline: performance.now() + 10000 });
-      if (job.command_id !== this.#id || job.state !== "running") return this.finish();
+      if (!await this.#running(performance.now() + 10000)) return this.finish();
       const box = await this.#request("GET", "", { replay: false, deadline: performance.now() + 10000 });
       if (!this.#timer || box.state !== "running") return;
       const data = await this.#exec(["beat"], performance.now() + 10000);
@@ -118,7 +135,7 @@ export class Input {
       try {
         result = await this.#exec(args, Math.min(until, now + 10000), requestId);
       } catch (error) {
-        if (error.retryable === false || !retryable.has(error.code)) throw new GaaraError(error.code,
+        if (!canRetry(error)) throw new GaaraError(error.code,
           error.command_id ? "Could not confirm the command input. It may have arrived." : "Could not send command input.");
         await timers.setTimeout(100);
         continue;
@@ -132,9 +149,11 @@ export class Input {
       }
       let ack;
       try { ack = JSON.parse(result.stdout); } catch { throw unexpected(); }
+      // Only a missing folder can mean startup. A runner that answered "closed" is final.
+      if (ack === "absent" && args[0] === "open") ack = await this.#retryOpen(until) ? "retry" : "closed";
       if (ack === "retry" || ack === "busy") {
         requestId = "aux-" + randomUUID();
-        await timers.setTimeout(100);
+        await timers.setTimeout(Math.min(100, until - performance.now()));
         continue;
       }
       if (ack === "closed") {

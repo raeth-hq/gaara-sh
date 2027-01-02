@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from . import _create_options as creation, mode as pause
-from .client import GaaraError, _invalid, _route, _unexpected
+from .client import _WAKING, GaaraError, _invalid, _route, _unexpected
 
 
 def _text(value):
@@ -50,6 +50,7 @@ def _available(client, word, settings=None):
             creation.require(config, field)
     if creation.timed(settings or {}) and "lifetime" not in features:
         raise GaaraError("not_supported", "This server doesn't support sandbox time limits. No sandbox was created.")
+    creation.check_auto_stop(config, settings or {})
     return config
 
 
@@ -59,13 +60,13 @@ def _lost(snapshot, code="server_error"):
     return GaaraError(code, message)
 
 
-def _request(client, method, path, body=None, *, deadline=None):
+def _request(client, method, path, body=None, *, deadline=None, lost=None):
     # Keep one key and one resolved source across every attempt.
     create = method == "POST"
     key = str(uuid.uuid4()) if create else None
     started = time.monotonic()
     if deadline is None:
-        deadline = started + 60
+        deadline = started + _WAKING
     cuts = 0
     while True:
         try:
@@ -86,9 +87,13 @@ def _request(client, method, path, body=None, *, deadline=None):
                 if (not create or getattr(error, "retryable", None) is False
                         or error.code not in ("server_error", "server_unreachable", "timeout")):
                     raise
-                cuts += 1
-                delay = 0.2 * cuts
+                # A silent try may still be working. The same key gets its result, until the time is over.
+                silent = error.code == "timeout"
+                cuts += not silent
+                delay = 0.2 * (1 if silent else cuts)
                 if cuts > 2 or time.monotonic() + delay >= deadline:
+                    if lost:
+                        raise GaaraError(error.code, lost) from None
                     raise _lost(path.endswith("/snapshots"), error.code) from None
             time.sleep(delay)
 
@@ -189,8 +194,9 @@ class Snapshots:
         data = _request(self._client, "POST", "", options, deadline=deadline)
         return self._finish(data, source.source_id, data.get("from_snapshot_id"), source.id, options, asked)
 
-    def _fork(self, identifier, name, timeout, idle_timeout, internet, deadline, sign_in=None):
+    def _fork(self, identifier, name, timeout, idle_timeout, internet, deadline, sign_in, auto_stop):
         settings = creation.settings(timeout, idle_timeout, internet, sign_in=sign_in)
+        settings.update(creation.auto_stop(auto_stop))
         body = dict(settings)
         if name is not None:
             body["name"] = _name(name)
@@ -205,7 +211,7 @@ class Snapshots:
             verify(data)
             return self._client._ready(data, time.monotonic() + 60, verify=verify)
         except GaaraError as error:
-            error.sandbox_id = data["id"]
+            creation.unusable(error, data)
             raise
 
     def _finish(self, data, original_id, reported, expected, settings, asked=None):
@@ -233,5 +239,5 @@ class Snapshots:
             pause.verify(info, asked, data.get("name"))
             return info
         except GaaraError as error:
-            error.sandbox_id = data["id"]
+            creation.unusable(error, data)
             raise

@@ -15,7 +15,7 @@ Create an API key in the [Gaara dashboard](https://app.gaara.sh) and set
 
 ## Run a command
 
-If a busy server asks you to retry within 20 seconds, the SDK retries sandbox creation and copies for up to one minute or until your request deadline, whichever comes first.
+If a busy server asks you to retry within 20 seconds, the SDK retries sandbox creation and copies for up to 95 seconds or until your request deadline, whichever comes first.
 
 Save any one example as `example.mjs` and run `node example.mjs`. A running
 sandbox costs credit. Pausing preserves files. Deleting a sandbox removes its files.
@@ -146,6 +146,29 @@ try {
 }
 ```
 
+## Auto-stop
+
+A sandbox you create with this package can stop by itself. It keeps its files, and you can start it again. `autoStop` is the time
+until then in seconds, from 60. `null` turns it off. If you leave it out, Gaara chooses.
+
+```js
+import { Gaara } from "gaara-sh";
+
+const box = await new Gaara().create({ autoStop: 7200 });
+try {
+  const { extended_by } = await box.extend(600);
+  console.log(extended_by, box.stopsIn);
+} finally {
+  await box.delete();
+}
+```
+
+`extend()` adds time. While the sandbox is stopped, other calls fail with `sandbox_stopped`. `start()`
+starts it again with its own `autoStop`, and `extend()` starts it with the time you give. A running
+sandbox costs money.
+
+At `endsAt` the sandbox stops for good. It is then deleted with its files. No call moves this time.
+
 ## Snapshots and copies
 
 A copy contains all files, including saved conversations from Codex and Claude Code, and starts signed out.
@@ -222,7 +245,7 @@ try {
 
 `target` and `autoArchiveInterval` have no effect and give a warning. Gaara chooses the location.
 
-By default, a positive `autoStopInterval` pauses the sandbox after that many idle minutes. Calling `stop()` on an ephemeral sandbox you created with this client deletes it.
+By default, a positive `autoStopInterval` pauses the sandbox after that many idle minutes. It is not the `autoStop` above, which is off here unless your account has a limit. Calling `stop()` on an ephemeral sandbox you created with this client deletes it.
 
 For a private Git repository, use an HTTPS URL and pass a username and a password or token. Gaara passes the token to that git command as an environment variable. Use a token with access to only this repository and a short expiry date.
 
@@ -247,6 +270,37 @@ environment. A sandbox ID works in every environment you can see.
 The error `environment_not_found` means that the workspace has no environment
 with this name. If you choose one but environments aren't available for your
 account yet, every call ends with `not_supported`.
+
+## Changes in 0.2.8
+
+- A paused sandbox can take longer to wake. Requests now wait up to 95 seconds for an answer instead of 60.
+  File transfers wait up to 95 seconds instead of 45, plus the time for the data. A limit that you set stays
+  as it is.
+- If starting, extending, a snapshot or a copy gets no answer, the SDK asks again with the same key until this
+  time is over, so the work is done only once. Before, it stopped after three tries.
+- If your account has no credit left, the error now shows what the service says. If the service gives no
+  reason, it says that the sandbox ran out of credit or that you don't have enough credit to start it. The
+  error codes stay the same.
+
+## Changes in 0.2.7
+
+- Check `runUntil` and `pauseReason` to see when a sandbox must pause and why it paused.
+- The SDK waits for start limits within the request timeout. The CPU client raises `GaaraPlanRequiredError` if the server returns `plan_required`.
+
+## Changes in 0.2.6
+
+- `mode` takes `standby` or `always-on`. Code that still says `instant` keeps working: the sandbox uses Standby and pauses after 5 quiet minutes, and you get a warning.
+- `autoStop` for `create()` and `fork()`: the sandbox stops after this time and keeps its files. New:
+  `extend()`, `start()`, `stopsIn` and `endsAt`. See [Auto-stop](#auto-stop).
+- If a sandbox stops while you wait for a command, you get `sandbox_stopped`. The command goes on after
+  `start()`.
+- Auto-stop is off for sandboxes from the CPU client, unless your account has a limit. `autoStopInterval`
+  is still the pause.
+- A sandbox from the CPU client without `resources` and without a snapshot now gets the usual size of
+  your account, as with `new Gaara().create()`. Before, it always got the smallest size. A larger size costs
+  more, so set `resources` if you want a certain one.
+- If a new sandbox or a copy is still starting when the wait ends, you get `timeout` with
+  `error.sandbox_id`. Get it later with this ID, don't create a second one.
 
 ## Changes in 0.2.4
 

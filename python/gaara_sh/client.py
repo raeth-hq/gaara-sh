@@ -16,32 +16,51 @@ from typing import Any, Optional, Union
 from urllib.parse import quote, urlencode, urlsplit
 
 _MAX_FILE = 8 * 1024 ** 2
-_CLIENT = {"Gaara-Client": "python"}
+# Gaara-Knows says what this version understands, so the service can answer in the same words.
+_CLIENT = {"Gaara-Client": "python", "Gaara-Knows": "two-modes"}
 _LOST_CREATE = "The sandbox may have been created. Check with client.list() before trying again."
+_STARTING = "The sandbox is still starting. Get it later with its ID, don't create a second one."
 _UNSET: Any = object()
+# How many seconds a request waits whose sandbox may have to wake first. That is a little longer than the service
+# itself takes, so its answer comes first. Reading the settings wakes nothing.
+_WAKING = 95
+_READING = 60
 _REASONS = {
     "sandbox_queued": "This new sandbox is still in line. Use delete() to leave the line.",
     "environment_not_found": "This environment doesn't exist in the workspace of your API key.",
     "key_no_right": "This API key can't do that. Create one with more permissions in the dashboard.",
-    "low_credit": "Add credit before starting a sandbox.",
     "sandbox_stopped": "This sandbox is stopped.",
     "cannot_pause": "This sandbox cannot be paused.",
     "state_change_limit": "Too many changes to this sandbox. Wait a moment and try again.",
     "command_record_limit": "This sandbox has reached 100,000 commands. Create a new sandbox to run more.",
     "network_blocked": "Internet access isn't turned on for this account.",
     "permission_denied": "The sandbox account does not have permission to access this file.",
-    "vm_paused_no_credit": "The command stopped because your sandbox ran out of credit. Add credit and run a new command.",
     "not_ready": "The sandbox is not ready yet. Try again in a few seconds.",
     "output_lost": "The command ran, but its output couldn't be delivered. It may be too large or not plain text. "
                    "Write it to a file and download the file.",
     "outcome_unknown": "The command may have run, but its result is unknown. "
                        "Check the sandbox before you run it again.",
 }
+# A sandbox that stopped by itself keeps its files and can go on.
+_STOPPED = {
+    "sandbox_stopped": "This sandbox is stopped. Its files are kept. Start it again with start().",
+    "outcome_unknown": "The sandbox stopped while the command ran. "
+                       "Start it again, then check before you run the command again.",
+}
 _NO_OUTPUT_YET = "The command ran or may still be running, but its output isn't available yet."
+# The service says what an account can do without credit. These words are for an answer without its sentence.
+_CREDIT = {
+    "low_credit": "You don't have enough credit to start this sandbox.",
+    "vm_paused_no_credit": "The command stopped because your sandbox ran out of credit. Choose a plan and run a new command.",
+}
 _FALLBACK = {
+    **_CREDIT,
+    "plan_required": "You need a plan to start a sandbox.",
+    "start_limit": "The account has reached its start limit.",
     "name_taken": "A sandbox with this name already exists. Choose another name.",
     "capacity": "All machines are busy right now. Try again in a minute.",
     "spending_limit": "You've reached your spending limit. Change it in the dashboard.",
+    "sandbox_ended": "This sandbox has reached its end. It can't be started again.",
 }
 _KNOWN = set(_REASONS).union(_FALLBACK, """
 name_in_use snapshot_limit snapshot_no_space snapshot_not_ready invalid_state
@@ -51,7 +70,7 @@ sandbox_failed too_many_requests rate_limited network_unverified key_limit size_
 desktop_starting desktop_busy picture_too_large not_supported command_not_found
 invalid_request output_expired server_unreachable server_error small_available is_directory not_directory
 """.split())
-_RETRY = {"sandbox_busy", "not_ready", "too_many_requests", "rate_limited", "network_unverified"}
+_RETRY = {"start_limit", "sandbox_busy", "not_ready", "too_many_requests", "rate_limited", "network_unverified"}
 _ID = re.compile(r"sbx_[\w-]+|[a-f0-9]{12}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", re.I | re.ASCII)
 
 
@@ -59,6 +78,7 @@ class GaaraError(Exception):
     max: Optional[int] = None
     needed_micros: Optional[int] = None
     credit_micros: Optional[int] = None
+    _told = False
 
     def __init__(self, code: str, message: str, retry_after: Optional[float] = None,
                  limit: Optional[Union[str, int]] = None):
@@ -68,6 +88,8 @@ class GaaraError(Exception):
         self.retry_after = retry_after
         self.limit: Optional[Union[str, int]] = limit
         self.retry_after_ms = None
+        self.reason: Optional[str] = None
+        self.window: Optional[str] = None
         self.sandbox_id: Optional[str] = None
         # Set when the error is about a command that ran, may have run or may still be running.
         self.command_id: Optional[str] = None
@@ -121,21 +143,43 @@ def _route(identifier):
     return "/" + quote(identifier, safe="")
 
 
-def _error(data, header, key):
+# Our own scripts that go out with the caller's variables. A sentence may share words with them.
+_SCRIPTS = []
+
+
+def _repeats(text, body):
+    """A refused command or variable must not come back in a message. Our own field names and scripts don't count."""
+    values = [part for value in body.values() for part in (value if isinstance(value, list) else [value])]
+    given = _encode([part for part in values if part not in _SCRIPTS])
+    words = [re.sub(r"^\W+|\W+$", "", word) for gap in (r"\s+", r"\W+") for word in re.split(gap, str(text))]
+    return any(len(word) > 3 and _encode(word)[1:-1] in given for word in words)
+
+
+def _start_limit(data):
+    return (data.get("code") == "start_limit" or
+            data.get("code") == "too_many_requests" and data.get("reason") == "start_limit")
+
+
+def _error(data, header, key, own=False):
     code = data.get("code")
     known = isinstance(code, str) and code in _KNOWN
     message = data.get("error")
     command = data.get("command_id")
     if not _valid_id(command) or key in command:
         command = None
-    if not known or code in _FALLBACK:
+    told = False
+    start_limit = _start_limit(data)
+    if not known or code in _FALLBACK or own or start_limit:
         text = message.strip() if isinstance(message, str) else ""
         # Match the CLI's limit in UTF-16 code units, including supplementary characters.
         safe = (key and 0 < len(text) < 400 and len(text.encode("utf-16-le", "surrogatepass")) // 2 < 400
                 and key not in text and not re.search(r"\bHTTP\b|^\d{3}\b|[{}]|\b\w+_\w+\b", text, re.I | re.ASCII)
                 and not any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in text))
-        if known:
-            message = text if safe else _FALLBACK[code]
+        if own:
+            told = bool(safe)
+            message = text if safe else _FALLBACK.get("start_limit" if start_limit else code)
+        elif known:
+            message = text if safe else _FALLBACK["start_limit" if start_limit else code]
         elif safe and isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{1,39}", code) and key not in code:
             message = text
         else:
@@ -151,11 +195,18 @@ def _error(data, header, key):
     if delay is not None and (not math.isfinite(delay) or delay < 0):
         delay = None
     message = _NO_OUTPUT_YET if command and code == "not_ready" else _REASONS.get(code, message)
+    if data.get("stop_reason"):
+        message = _STOPPED.get(code, message)
     if code not in _REASONS and (not isinstance(message, str) or not message or key in message):
         message = "Gaara could not complete the request."
     limit = data.get("limit")
     error = GaaraError(code, message, delay, limit if type(limit) is int else None)
     error.command_id = command
+    error._told = told
+    if start_limit:
+        error.reason = "start_limit"
+        if data.get("window") in ("minute", "hour", "day"):
+            error.window = data["window"]
     if not known:
         # A new refusal can share a name with a local failure such as timeout.
         error.retryable = False
@@ -195,7 +246,7 @@ def _read(response, binary, deadline, connection, max_bytes):
             raise _large() if binary else _unexpected()
         parts.append(chunk)
         if binary:
-            deadline = time.monotonic() + 45
+            deadline = time.monotonic() + _WAKING
     if length is not None and size != length:
         raise http.client.IncompleteRead(b"", length - size)
     data = b"".join(parts)
@@ -309,7 +360,7 @@ class Gaara:
                  snapshots=False, sensitive=False, flight=None):
         # A flight lets a copy stop its requests and hear when to slow down.
         if deadline is None:
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + (_READING if config else _WAKING)
         authenticate = not config or config == "create"
         if authenticate and not self._key:
             raise GaaraError("not_logged_in", "Supply an API key or set GAARA_API_KEY.")
@@ -325,11 +376,13 @@ class Gaara:
         guarded_create = create and create_key is None and any(k in body for k in ("timeout", "idle_timeout", "env", "labels"))
         safe = method == "GET" or guarded_create
         sensitive = sensitive or path.endswith("/env") or (isinstance(body, dict) and "env" in body)
+        given = body if isinstance(body, dict) else {}
         changing_mode = method == "PATCH" and "mode" in body
         can_probe = method == "POST" and path.endswith("/exec") and body.get("command_id")
         retries = 0
         if create_key is not None:
             create = True
+        making = create and (not path or path.endswith("/fork"))
         if create:
             headers["Idempotency-Key"] = create_key or str(uuid.uuid4())
         if body is not None:
@@ -344,7 +397,7 @@ class Gaara:
             # per 32 KiB and keep this budget separate from readiness retries.
             # Pieces of one copy share a slow connection.
             rate = 24000 / flight.share if flight else 32768
-            budget = 45 + math.ceil(len(body or b"") / rate) if binary else remaining
+            budget = _WAKING + math.ceil(len(body or b"") / rate) if binary else remaining
             if create_key is not None:
                 # Limit each copy attempt separately from the total retry budget.
                 budget = min(20, budget)
@@ -407,12 +460,17 @@ class Gaara:
                                 or not reason.isprintable() or self._key in reason):
                             reason = "This server doesn't support that pause mode."
                         raise GaaraError("not_supported", reason)
+                    # The service's own sentence about an order says when to try again, or why this time can't be chosen.
+                    own = making and (data.get("code") in ("server_busy", "plan_required") or _start_limit(data)
+                                      or sensitive and data.get("code") == "invalid_request"
+                                      and given.get("auto_stop", "default") != "default")
                     if not replay or config or sensitive:
-                        data.pop("error", None)
+                        if not own or _repeats(data.get("error"), given):
+                            data.pop("error", None)
                         if isinstance(data.get("limit"), str):
                             data.pop("limit")
                     header = response.getheader("Retry-After")
-                    error = _error(data, header, self._key)
+                    error = _error(data, header, self._key, own)
                     if live_command and data.get("code") == "server_error":
                         error.retryable = True
             except (TimeoutError, socket.timeout):
@@ -453,7 +511,7 @@ class Gaara:
                     flight.release(conn)
             # A busy refusal guarantees no VM was made, even without replay
             # support. A missing reply still follows the network rules above.
-            if (create and (not path or path.endswith("/fork")) and response.status in (429, 503)
+            if (making and response.status in (429, 503)
                     and error.code == "server_busy" and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", header or "")
                     and error.retry_after is not None and error.retry_after <= 20):
                 delay = max(0.05, error.retry_after + random.random())
@@ -477,14 +535,19 @@ class Gaara:
             else:
                 time.sleep(delay)
 
+    def _given_up(self):
+        """Harbor ends the wait for a sandbox when its trial is stopped."""
+        return False
+
     def _ready(self, data, deadline, *, allow_failed=False, settings=None, verify=None):
         identifier = data.get("id")
         path = _route(identifier)
         while data.get("state") in ("starting", "waking"):
-            if time.monotonic() + 1 >= deadline:
+            if time.monotonic() + 1 >= deadline or self._given_up():
                 raise _timeout()
             time.sleep(1)
-            data = self._request("GET", path, deadline=deadline, sensitive=bool(settings and "env" in settings))
+            data = self._request("GET", path, deadline=min(deadline, time.monotonic() + 60),
+                                 sensitive=bool(settings and "env" in settings))
             if verify:
                 verify(data)
             if data.get("id") != identifier:
@@ -502,20 +565,22 @@ class Gaara:
                internet: Optional[bool] = None, from_snapshot: str = _UNSET,
                env: Optional[dict[str, str]] = None,
                labels: Optional[dict[str, str]] = None, gaara_sign_in: Optional[bool] = None,
-               _deadline=None) -> Sandbox:
+               auto_stop: Optional[int] = _UNSET, _deadline=None) -> Sandbox:
         """From a snapshot, files and environment variables are copied as they are, including passwords
         and keys. The copy starts signed out of known logins.
         Omit internet to use the snapshot's saved setting. If unknown, internet access is off.
         Labels and time limits are not inherited. The new sandbox costs the usual rate.
         With gaara_sign_in=False, the gaara command inside the new sandbox isn't signed in.
+        auto_stop is a number of seconds. Then the sandbox stops and keeps its files. None turns this off.
         """
         from . import _create_options, mode as pause
 
-        deadline = min(time.monotonic() + 60, _deadline if _deadline is not None else math.inf)
+        deadline = min(time.monotonic() + _WAKING, _deadline if _deadline is not None else math.inf)
         body = {k: v for k, v in (("name", name), ("size", size)) if v is not None}
         if not all(isinstance(value, str) for value in body.values()):
             raise _invalid("Supply a name and size as text.")
         settings = _create_options.settings(timeout, idle_timeout, internet, env, labels, gaara_sign_in)
+        settings.update(_create_options.auto_stop(auto_stop))
         body.update(settings)
         asked = None
         if mode is not None or idle_minutes is not None:
@@ -534,11 +599,13 @@ class Gaara:
             _create_options.confirm(self, data, settings)
             if "mode" in data:
                 pause.verify(data, asked, name)
-            info = self._ready(data, deadline, settings=settings)
+            # The order may have used up its time. Unless the caller gave a limit, the start gets as much again.
+            end = time.monotonic() + _WAKING if _deadline is None else _deadline
+            info = self._ready(data, end, settings=settings)
             pause.verify(info, asked, name)
             return Sandbox(self, info)
         except GaaraError as error:
-            error.sandbox_id = data["id"]
+            _create_options.unusable(error, data)
             raise
 
     def list(self, *, labels: Optional[dict[str, Optional[str]]] = None) -> list[Sandbox]:
@@ -562,7 +629,7 @@ class Gaara:
     def get(self, name_or_id: str) -> Sandbox:
         if not isinstance(name_or_id, str) or not name_or_id:
             raise _invalid("Supply a sandbox name or ID.")
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + _WAKING
         identifier = name_or_id
         if not _ID.fullmatch(identifier):
             boxes = self.list()
@@ -684,6 +751,41 @@ class Sandbox:
     def can_restart(self) -> Optional[bool]:
         return self.info.get("can_restart")
 
+    @property
+    def auto_stop(self) -> Optional[int]:
+        """Seconds that each start gives, or None if the sandbox doesn't stop by itself."""
+        return self.info.get("auto_stop")
+
+    @property
+    def run_until(self) -> Optional[str]:
+        return self.info.get("run_until")
+
+    @property
+    def pause_reason(self) -> Optional[str]:
+        return self.info.get("pause_reason")
+
+    @property
+    def stops_at(self) -> Optional[str]:
+        return self.info.get("stops_at")
+
+    @property
+    def stops_in(self) -> Optional[int]:
+        """Seconds left when this information was read. Read again with client.get()."""
+        return self.info.get("stops_in")
+
+    @property
+    def stopped_at(self) -> Optional[str]:
+        return self.info.get("stopped_at")
+
+    @property
+    def ends_at(self) -> Optional[str]:
+        """From then on the sandbox can't run, and it is deleted with its files. Nothing moves this time."""
+        return self.info.get("ends_at")
+
+    @property
+    def ends_in(self) -> Optional[int]:
+        return self.info.get("ends_in")
+
     def set_mode(self, mode: str, idle_minutes: Optional[int] = None) -> dict[str, Any]:
         from . import mode as pause
 
@@ -780,18 +882,20 @@ class Sandbox:
 
     def fork(self, name: Optional[str] = None, timeout: Optional[int] = None,
              idle_timeout: Optional[int] = None, *, internet: bool = _UNSET,
-             gaara_sign_in: Optional[bool] = None, _deadline=None) -> Sandbox:
+             gaara_sign_in: Optional[bool] = None, auto_stop: Optional[int] = _UNSET, _deadline=None) -> Sandbox:
         """A fork costs the usual sandbox rate. Files and environment variables are copied as they are,
         including passwords and keys. It starts signed out of known logins.
         Omit internet to inherit the source setting. If unknown, internet access is off.
         Labels and time limits are not inherited.
         With gaara_sign_in=False, the gaara command inside the copy isn't signed in.
+        auto_stop works as in create(). It is not inherited.
         """
         if internet is not _UNSET and type(internet) is not bool:
             raise _invalid("Use true or false for internet.")
-        deadline = min(time.monotonic() + 60, _deadline if _deadline is not None else math.inf)
+        deadline = min(time.monotonic() + _WAKING, _deadline if _deadline is not None else math.inf)
         return Sandbox(self._client, self._client.snapshots._fork(
-            self.id, name, timeout, idle_timeout, None if internet is _UNSET else internet, deadline, gaara_sign_in))
+            self.id, name, timeout, idle_timeout, None if internet is _UNSET else internet, deadline,
+            gaara_sign_in, auto_stop))
 
     def save(self) -> dict[str, Any]:
         """Save a paused sandbox to disk. Call pause() first."""
@@ -805,10 +909,40 @@ class Sandbox:
         return data
 
     def wake(self) -> dict[str, Any]:
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + _WAKING
         data = self._invoke("POST", "/wake", deadline=deadline)
         if data.get("id") != self.id:
             raise _unexpected()
+        self.info = self._client._ready(data, deadline)
+        return self.info
+
+    def _order(self, word, body, deadline, lost):
+        """Send one order, and send it again only with the same key, so that it counts once."""
+        from .snapshots import _request
+        self._require("auto-stop")
+        data = _request(self._client, "POST", self._path + "/" + word, body, deadline=deadline,
+                        lost=lost + " Check client.get() before trying again.")
+        if data.get("id") != self.id:
+            raise _unexpected()
+        return data
+
+    def extend(self, seconds: int) -> dict[str, Any]:
+        """Add seconds to the time until this sandbox stops. A stopped one starts again with this time and costs money.
+        The result has extended_by, the seconds that were really added: fewer at the end of the sandbox,
+        and 0 if it doesn't stop by itself.
+        """
+        if type(seconds) is not int or seconds < 60:
+            raise _invalid("Use a whole number of at least 60 seconds.")
+        data = self._order("extend", {"seconds": seconds}, time.monotonic() + _WAKING, "The time may have been added.")
+        # These describe the order and not the sandbox.
+        self.info = {k: v for k, v in data.items()
+                     if k not in ("extended_by", "cut_to_end", "started", "repeated", "message")}
+        return data
+
+    def start(self) -> dict[str, Any]:
+        """Start a stopped sandbox with its own auto_stop. It costs money while it runs."""
+        deadline = time.monotonic() + _WAKING
+        data = self._order("start", {}, deadline, "The sandbox may be running and costing money.")
         self.info = self._client._ready(data, deadline)
         return self.info
 

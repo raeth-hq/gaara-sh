@@ -3,7 +3,7 @@
 import re
 from datetime import datetime
 
-from .client import GaaraError, _invalid, _route
+from .client import _STARTING, _UNSET, GaaraError, _invalid, _route
 
 _SIGN_IN = "gaara_sign_in=False"
 
@@ -88,6 +88,31 @@ def settings(timeout, idle_timeout, internet, env=None, tags=None, sign_in=None)
     return body
 
 
+def auto_stop(seconds):
+    """Every create says when the sandbox stops. Left out, the server decides."""
+    if seconds is _UNSET:
+        return {"auto_stop": "default"}
+    if seconds is not None and (type(seconds) is not int or seconds < 60):
+        raise _invalid("Use a whole number of at least 60 seconds for auto_stop, or None to turn it off.")
+    return {"auto_stop": seconds}
+
+
+def _names_time(body):
+    return type(body.get("auto_stop")) is int
+
+
+def check_auto_stop(config, body):
+    """A server without auto-stop ignores the field, so a time must not get lost there."""
+    if not _names_time(body):
+        return
+    if not feature(config, "auto-stop"):
+        raise GaaraError("not_supported", "This server doesn't support auto_stop. No sandbox was created.")
+    limits = config.get("auto_stop")
+    longest = limits.get("max_seconds") if isinstance(limits, dict) else None
+    if type(longest) is int and body["auto_stop"] > longest:
+        raise _invalid(f"Use at most {longest} seconds for auto_stop.")
+
+
 def timed(body):
     return "timeout" in body or "idle_timeout" in body
 
@@ -95,20 +120,21 @@ def timed(body):
 def config(client, body):
     """Check account-specific capabilities without changing public client.config()."""
     required = [word for word in ("env", "labels") if word in body]
-    if not timed(body) and not required:
+    if not timed(body) and not required and not _names_time(body):
         return None
     try:
         result = client._request("GET", "/api/config", config="create")
     except GaaraError as error:
         if error.code == "not_logged_in":
             raise
-        if required:
+        if required or _names_time(body):
             raise GaaraError("not_supported", "Couldn't confirm the requested settings. No sandbox was created.") from None
         raise GaaraError("not_supported", "Couldn't confirm sandbox time limits. No sandbox was created.") from None
     for word in required:
         require(result, word)
     if timed(body) and not feature(result, "lifetime"):
         raise GaaraError("not_supported", "This server doesn't support sandbox time limits. No sandbox was created.")
+    check_auto_stop(result, body)
     return result
 
 
@@ -148,6 +174,9 @@ def mismatch(info, body):
     # Older servers with no network support omit this field.
     if "internet" in body and info.get("internet", False) is not body["internet"]:
         return "internet"
+    # Without auto-stop a server says nothing about it, and then nothing stops the sandbox.
+    if body.get("auto_stop", "default") != "default" and info.get("auto_stop") != body["auto_stop"]:
+        return "auto_stop"
     if "gaara_sign_in" in body and info.get("gaara_sign_in") is not False:
         return _SIGN_IN
     return None
@@ -173,6 +202,22 @@ def _signs_nobody_in(client, info):
     except GaaraError:
         return False
     return isinstance(features, list) and "self-key" not in features
+
+
+def unusable(error, box):
+    """Why a sandbox that was just ordered can't be used. The order arrived, so another one would make a second sandbox."""
+    own = None
+    if box.get("state") == "starting":
+        if error.code == "not_found":
+            # No server had room for it. Nothing was made, so there is no ID to look for.
+            own = GaaraError("server_busy", "The sandbox couldn't start. You weren't charged.")
+        elif error.code == "timeout":
+            own = GaaraError("timeout", _STARTING)
+            own.sandbox_id = box["id"]
+    if own:
+        own._told = True
+        raise own from None
+    error.sandbox_id = box["id"]
 
 
 def confirm(client, info, body, *, fork=None):

@@ -78,6 +78,8 @@ def run(client, test):
         return client.list()[0]
     if test.get("op") == "get":
         return client.get("sbx_1")
+    if test.get("op") == "run":
+        return client.get("sbx_1").run(test["command"], **test["options"])
     return client.create(**test["options"])
 
 
@@ -91,6 +93,8 @@ def exercise(client, server, test):
         assert error.code == test.get("code"), (test["case"], error)
         for k, v in test.get("fields", {}).items():
             assert getattr(error, k) == v
+        assert error.message == test.get("message", error.message), (test["case"], error)
+        assert error._told == test.get("told", error._told), test["case"]
         for part in test.get("contains", []):
             assert part in error.message, error.message
     else:
@@ -103,7 +107,11 @@ def exercise(client, server, test):
         if route == "POST":
             assert headers["Idempotency-Key"]
             keys.add(headers["Idempotency-Key"])
-            assert json.loads(raw) == test["body"]
+            assert json.loads(raw) == {**test["body"], "auto_stop": "default"}
+        elif route.endswith("/exec"):
+            body = json.loads(raw)
+            del body["command_id"]
+            assert body == test["body"]
         else:
             assert not raw
     assert len(keys) <= 1

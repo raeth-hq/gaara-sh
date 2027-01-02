@@ -9,12 +9,13 @@ import uuid
 from functools import partial
 from typing import Any, Iterator, Optional, Union
 
-from .client import GaaraError, _encode, _invalid, _unexpected, _valid_id
+from .client import _FALLBACK, _WAKING, GaaraError, _encode, _invalid, _unexpected, _valid_id
 from . import _create_options, _input
 
 _COLLECTION = "/commands"
 _REASONS = ("exited", "time_limit", "stopped", "vm_deleted", "vm_paused_no_credit")
 _CUT = "The command was cut off, and its result is unknown. Check the sandbox before you run it again."
+_RESTS = "The sandbox stopped while the command ran. The command goes on when the sandbox starts again."
 _Command = Union[str, list[str], tuple[str, ...]]
 
 
@@ -65,7 +66,7 @@ def _call(invoke, method, path, body=None, *, poll=False):
     attempt = 0
     while True:
         try:
-            deadline = min(until, time.monotonic() + 60) if stopping else None
+            deadline = min(until, time.monotonic() + _WAKING) if stopping else None
             return invoke(method, path, body, command=True, deadline=deadline, replay=not poll)
         except GaaraError as error:
             if error.code in ("output_lost", "outcome_unknown"):
@@ -144,7 +145,8 @@ class CommandHandle:
         """Wait 0 to 20 whole seconds for output. Zero polls immediately, even if both streams are empty.
 
         Return None after the final response. If the command was cut off and its result is unknown, raise
-        outcome_unknown after the last output.
+        outcome_unknown after the last output. If the sandbox stopped meanwhile, raise sandbox_stopped.
+        After start() you can read on.
         """
         if type(wait) is not int or not 0 <= wait <= 20:
             raise _invalid("Use a whole number from 0 to 20 for wait.")
@@ -178,8 +180,13 @@ class CommandHandle:
         elif state == "finished":
             self._result = dict(command_id=self.id, user=self.user, exit_code=data["exit_code"],
                                 end_reason=reason, timed_out=reason == "time_limit", skipped=self._skipped + skipped)
-        elif wait and not stdout and not stderr:
-            time.sleep(0.1)
+        elif not stdout and not stderr:
+            if data.get("sandbox_state") == "stopped":
+                # Nothing more comes until somebody starts it again.
+                raise _named(GaaraError("sandbox_ended", _FALLBACK["sandbox_ended"])
+                             if data.get("stop_reason") == "end" else GaaraError("sandbox_stopped", _RESTS), self.id)
+            if wait:
+                time.sleep(0.1)
         self._out, self._err = out, err
         self._skipped += skipped
         return dict(stdout=stdout, stderr=stderr, skipped=skipped, state=state)

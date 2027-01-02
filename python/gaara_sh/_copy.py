@@ -29,7 +29,7 @@ WIDE = 2 * 720 * 1024  # One command reply, half on stdout and half on stderr.
 PIECES = 4  # Raw requests at a time, on a server that takes several for one sandbox.
 TOGETHER = 500_000_000  # Up to here, all pieces wait next to the finished file if there is room.
 BLOCKS = 6  # Commands at a time, for a private file of root and for a sandbox without room.
-QUICK = 2  # Seconds. A reply has 60, also on a slow line.
+QUICK = 2  # Seconds. A reply has 95, also on a slow line.
 
 
 def _lost(error):

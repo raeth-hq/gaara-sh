@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { text } from "node:stream/consumers";
 import { Gaara, GaaraError, formatPrice } from "../typescript/index.js";
+import { told } from "../typescript/create-options.js";
 
 // Shared HTTP steps: route, reply (fixture or object), status, Retry-After, repetitions.
 const cases = JSON.parse(readFileSync(new URL("create-cases.json", import.meta.url)));
@@ -30,8 +31,11 @@ const server = createServer(async (req, res) => {
     assert.ok(id);
     keys.add(id);
   }
-  if (route === "POST") assert.deepEqual(JSON.parse(input), scenario.body);
-  else assert.equal(input, "");
+  if (route === "POST") assert.deepEqual(JSON.parse(input), { ...scenario.body, auto_stop: "default" });
+  else if (route.endsWith("/exec")) {
+    const { command_id, ...body } = JSON.parse(input);
+    assert.deepEqual(body, scenario.body);
+  } else assert.equal(input, "");
   if (answer === "cut") return res.destroy();
   if (status === 307) res.setHeader("Location", "/redirected");
   if (delay != null) res.setHeader("Retry-After", delay);
@@ -50,6 +54,7 @@ function check(box, expected) {
 async function run(client, test) {
   if (test.op === "list") return (await client.list())[0];
   if (test.op === "get") return client.get("sbx_1");
+  if (test.op === "run") return (await client.get("sbx_1")).run(test.command, test.options);
   return client.create(Object.fromEntries(Object.entries(test.options).map(([k, v]) => [camel(k), v])));
 }
 
@@ -69,6 +74,8 @@ try {
       assert.ok(!error.message.includes(key), scenario.case);
       assert.equal(error.code, scenario.code, scenario.case);
       for (const [k, v] of Object.entries(scenario.fields ?? {})) assert.equal(error[k], v);
+      if (scenario.message) assert.equal(error.message, scenario.message, scenario.case);
+      if (scenario.told !== undefined) assert.equal(!!error[told], scenario.told, scenario.case);
       for (const part of scenario.contains ?? []) assert.ok(error.message.includes(part), error.message);
       return true;
     });

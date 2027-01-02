@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import timers from "node:timers/promises";
 import { GaaraError } from "./index.js";
-import { environment, requireFeature } from "./create-options.js";
+import { environment, requireFeature, waking } from "./create-options.js";
 import { Input, wrap } from "./input.js";
 
 const collection = "/commands";
@@ -13,6 +13,8 @@ const invalid = message => new GaaraError("invalid_request", message);
 const named = (error, command_id) => Object.assign(error, { command_id: error.command_id ?? command_id });
 const cutOff = id => named(new GaaraError("outcome_unknown",
   "The command was cut off, and its result is unknown. Check the sandbox before you run it again."), id);
+const ended = "This sandbox has reached its end. It can't be started again.";
+const rests = "The sandbox stopped while the command ran. The command goes on when the sandbox starts again.";
 const unexpected = () => new GaaraError("server_error", "Gaara returned an unexpected command response.");
 
 const longLimit = 86400;
@@ -54,7 +56,7 @@ async function call(request, method, path, body, poll = false) {
   let until = stopping ? performance.now() + 120000 : undefined;
   for (let attempt = 0; ; attempt++) {
     try {
-      const deadline = stopping ? Math.min(until, performance.now() + 60000) : undefined;
+      const deadline = stopping ? Math.min(until, performance.now() + waking) : undefined;
       return await request(method, path, { body, command: true, deadline, replay: !poll });
     } catch (error) {
       if (["output_lost", "outcome_unknown"].includes(error.code)) throw named(error, id);
@@ -158,8 +160,12 @@ class CommandHandle {
           command_id: this.id, user: this.user, exit_code, end_reason,
           timed_out: end_reason === "time_limit", skipped: this.#skipped + skipped,
         });
-      } else if (wait && !stdout.length && !stderr.length) {
-        await timers.setTimeout(100);
+      } else if (!stdout.length && !stderr.length) {
+        // Nothing more comes until somebody starts it again.
+        if (data.sandbox_state === "stopped") {
+          throw named(data.stop_reason === "end" ? new GaaraError("sandbox_ended", ended) : new GaaraError("sandbox_stopped", rests), this.id);
+        }
+        if (wait) await timers.setTimeout(100);
       }
       this.#out = out;
       this.#err = err;

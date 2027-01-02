@@ -10,7 +10,7 @@ import weakref
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .client import GaaraError, _REASONS
+from .client import _CREDIT, _READING, _REASONS, _WAKING, GaaraError
 
 _PATH = "/desktop/actions"
 _LIMIT = 8 * 1024 ** 2
@@ -85,8 +85,8 @@ class Desktop:
     def _send(self, body, after=None):
         if after is not None:
             body["picture"] = _settings(after)
-        deadline = time.monotonic() + 60
-        features = (self._config(deadline) or {}).get("features")
+        deadline = time.monotonic() + _WAKING
+        features = (self._config(time.monotonic() + _READING) or {}).get("features")
         if not isinstance(features, list) or "desktop" not in features:
             raise GaaraError("not_supported", "This server doesn't support the desktop.")
         while True:
@@ -115,7 +115,7 @@ class Desktop:
                     "desktop_busy": "Someone has control of the desktop.",
                     "picture_too_large": "Request a picture under 8 MiB.",
                     "not_supported": "This sandbox has no desktop.",
-                }.get(code, _REASONS.get(code, "Gaara refused the desktop action."))
+                }.get(code, {**_REASONS, **_CREDIT}.get(code, "Gaara refused the desktop action."))
                 raise GaaraError(code, message, error.retry_after, error.limit) from None
         if body["action"] == "screenshot" or after is not None:
             try:

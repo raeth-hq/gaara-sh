@@ -347,12 +347,15 @@ class Copies(unittest.TestCase):
                            internet=False, mode="standby", idleMinutes=7)
         self.assertEqual(result["id"], "sbx_new")
         self.assertEqual(self.server.posts[-1][2], dict(from_snapshot="snap_saved", name="copy", size="default",
-                         timeout=30, idle_timeout=60, internet=False, mode="standby", idle_minutes=7))
+                         timeout=30, idle_timeout=60, internet=False, mode="standby", idle_minutes=7, auto_stop="default"))
         self.assertEqual(self.server.configs, 1)
         self.call("fork", name="copy2", timeout=86400, idleTimeout=86400)
-        self.assertEqual(self.server.posts[-1][2], dict(name="copy2", timeout=86400, idle_timeout=86400))
+        self.assertEqual(self.server.posts[-1][2], dict(name="copy2", timeout=86400, idle_timeout=86400, auto_stop="default"))
         self.call("fork")
-        self.assertEqual(self.server.posts[-1][2], {})
+        self.assertEqual(self.server.posts[-1][2], dict(auto_stop="default"))
+        self.call("create", fromSnapshot="before", name="copy3", mode="instant")  # It is gone and means standby now.
+        self.assertEqual(self.server.posts[-1][2], dict(from_snapshot="snap_saved", name="copy3", mode="standby", idle_minutes=5,
+                         auto_stop="default"))
 
     def test_explicit_refusal(self):
         self.reset("refused")
@@ -363,11 +366,11 @@ class Copies(unittest.TestCase):
         for value in (True, False):
             result = self.call("fork", internet=value, name="copy", timeout=90)
             self.assertIs(result["internet"], value)
-            self.assertEqual(self.server.posts[-1][2], dict(name="copy", timeout=90, internet=value))
+            self.assertEqual(self.server.posts[-1][2], dict(name="copy", timeout=90, internet=value, auto_stop="default"))
             self.assertIs(self.server.posts[-1][2]["internet"], value)
         self.reset("inherit")
         self.assertIs(self.call("fork")["internet"], True)
-        self.assertEqual(self.server.posts[-1][2], {})
+        self.assertEqual(self.server.posts[-1][2], dict(auto_stop="default"))
         self.assertFalse(self.server.deleted)
 
     def test_fork_requires_exact_internet_confirmation(self):

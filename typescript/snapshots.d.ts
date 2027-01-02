@@ -1,6 +1,8 @@
 export interface ForkOptions {
   /** With false, the gaara command inside the copy isn't signed in. */
   gaaraSignIn?: boolean;
+  /** Works as in create(). It is not inherited. */
+  autoStop?: number | null;
   signal?: AbortSignal;
   name?: string;
   /** Omit to inherit internet access from the source. Unknown settings default to off. */

@@ -33,6 +33,8 @@ LATER = "The command ran or may still be running, but its output isn't available
 CHANGED = "The sandbox may have changed. Check the destination before retrying."
 SILENT = "The answer from the sandbox didn't arrive. Try again in a moment."
 GENERIC = "Gaara returned an unexpected response."
+NO_CREDIT = "The command stopped because your sandbox ran out of credit. Choose a plan and run a new command."
+RETIRED = dict(code="vm_paused_no_credit", trial=True, plans=True, ways=["upgrade"])
 # How the server answers a command in the sandbox of that name.
 ANSWERS = dict(
     lost=(409, dict(code="output_lost", error="Private " + KEY, retryable=False)),
@@ -43,6 +45,8 @@ ANSWERS = dict(
     secret=(409, dict(code="outcome_unknown", command_id="job." + KEY)),
     credit=(402, dict(code="no_credit", command_id=None)),
     refused=(400, dict(code="future_code", error="Please wait.", command_id=None)),
+    retired=(409, dict(RETIRED, error="Upgrade your plan.")),
+    repeats=(409, dict(RETIRED, error="The command stopped because of blue.")),
 )
 # How a command ends in the sandbox of that name.
 ENDS = dict(
@@ -165,6 +169,7 @@ def python_cases(cases):
         run_root=lambda name: box(name).run("id", root=True),
         start=lambda name: box(name).commands.start("id"),
         start_env=lambda name: box(name).commands.start("id", env=env),
+        start_input=lambda name: box(name).commands.start("id", stdin=True, env=env),
         read=lambda name: read(box(name).commands.start("id")),
         attach=lambda name: read(box(name).commands.attach("job.1")),
         write=lambda name: box(name).commands.start("id", stdin=True).write("x"),
@@ -262,6 +267,12 @@ class Results(unittest.TestCase):
             ("run", "credit", "no_credit", "Gaara could not complete the request.", dict(command_id=[None])),
             ("run", "refused", "future_code", "Please wait.", dict(command_id=[None])),
         ])
+
+    def test_credit_errors_with_variables_ignore_old_billing_fields(self):
+        self.errors([(call, name, "vm_paused_no_credit", words)
+                     for call, words in (("run_env", NO_CREDIT), ("start_env", NO_CREDIT), ("start_input", NO_CREDIT),
+                                         ("cpu_env", UNKNOWN))
+                     for name in ("retired", "repeats")])
 
     def test_the_same_command_gives_its_result_later(self):
         def check(_, results):

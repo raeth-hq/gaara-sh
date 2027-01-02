@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "gaara-sh"
-version = "0.2.4"
+version = "0.2.8"
 description = "Create Gaara sandboxes, run commands and manage files."
 readme = "README.md"
 license = "MIT AND Apache-2.0"
@@ -14,6 +14,9 @@ license-files = [
 ]
 requires-python = ">=3.9"
 dependencies = []
+
+[project.optional-dependencies]
+harbor = ["harbor==0.32.0; python_version >= '3.12'"]
 
 [[project.authors]]
 name = "Raeth Corporation"

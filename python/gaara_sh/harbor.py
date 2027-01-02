@@ -12,9 +12,11 @@ import base64
 import contextlib
 import copy
 import errno
+import functools
 import hashlib
 import http.client
 import io
+import ipaddress
 import json
 import os
 import re
@@ -36,18 +38,23 @@ from typing import Any, Optional
 try:
     _HARBOR = version("harbor")
 except PackageNotFoundError:
-    raise ImportError("gaara_sh.harbor needs Harbor 0.32. Install harbor in the same environment.") from None
+    # On an older Python the extra installs nothing.
+    raise ImportError("Harbor needs Python 3.12 or newer." if sys.version_info < (3, 12) else
+                      'Install Harbor with: pip install "gaara-sh[harbor]"') from None
 if not _HARBOR.startswith("0.32."):
     raise ImportError(f"gaara_sh.harbor works with Harbor 0.32, but version {_HARBOR} is installed.")
 
 import yaml
 from harbor.constants import MAIN_SERVICE_NAME
 from harbor.environments.base import ExecResult
+from harbor.environments.definition import should_use_prebuilt_docker_image
+from harbor.environments.docker.compose_env import legacy_log_mount_env_vars
 from harbor.environments.docker.docker import (
     DockerEnvironment, DockerOptions, _sanitize_docker_compose_project_name)
 from harbor.environments.docker.docker_unix import UnixOps
 from harbor.environments.tar_transfer import extract_file
-from harbor.models.task.config import TaskConfig, TaskOS
+from harbor.models.task.config import (
+    NetworkAllowlistEntryType, NetworkMode, TaskConfig, TaskOS, classify_network_allowlist_entry)
 from harbor.models.task.paths import TaskPaths
 from harbor.models.task.verifier_mode import (
     VerifierEnvironmentMode, resolve_step_verifier_mode, resolve_task_verifier_mode,
@@ -58,13 +65,15 @@ from harbor.trial.network_policy import resolve_trial_network_plan
 from harbor.utils.path_safety import validated_download_path
 from pydantic import Field, model_validator
 
-from . import _create_options
+from . import __version__, _create_options, _harbor_cache, _harbor_files, _harbor_images, _harbor_services
 from .client import Gaara as Client
-from .client import _LOST_CREATE, GaaraError, _path
+from .client import _LOST_CREATE, _SCRIPTS, _STARTING, GaaraError, _path
 from .commands import _call, _payload
 
 LIFETIME = 3 * 3600  # A VM ends this long after Harbor last renewed it.
+KEPT = 24 * 3600  # A VM that stays after its trial ends this long after it. The service takes no more.
 RENEW = 600
+STOPS = 3600  # A VM that would stop by itself sooner than this gets this much more time.
 LATE = 60  # How long a VM is looked for whose order got no answer.
 PATIENCE = 30 * 60  # How long short calls are repeated while the connection is away.
 RESERVE_MB = 512  # Memory for the system beside the task.
@@ -82,16 +91,32 @@ AT_ONCE = 15  # Seconds. A refusal within this time says that the service takes 
 IDLE = 3  # Seconds without a request after which a connection is not used again.
 
 _GUEST = (Path(__file__).parent / "_harbor_guest.py").read_text()
+_SERVICES = Path(_harbor_services.__file__).read_text()
+_SCRIPTS.append(_GUEST)
 _BASE = "/workspace/.harbor"
 _TASK = "/opt/harbor/environment"
 _COMPOSE = "/run/harbor/compose"
 _LOGIN = "/run/harbor/login"
+_LOGS = "/opt/harbor/logs"
 _SOCKET = "/var/run/docker.sock"
+_COPY = "https://mirror.gcr.io"  # A public copy of Docker Hub.
 _SYSTEM = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"}
 
 # Tasks may ask for a verifier in an environment of its own. It starts in a VM of its own when the agent's
 # work is done. False refuses such tasks before a VM starts.
 _SEPARATE_VERIFIER = True
+
+# The word of the service for changing the network rule of a VM that runs.
+_RULES = "network_change"
+MOST_HOSTS = 100  # Of one rule.
+NO_GPU = "GPU sandboxes are unavailable right now. You weren't charged."
+RULE_WAIT = 120  # Seconds in which the service has to confirm one.
+SETTLE = 3  # Seconds after the start of several services. Then all of them have to run.
+
+# Variables of this computer that never go to a VM, even if a task's Compose file names them.
+_OURS = re.compile(r"(GAARA|DOCKER|COMPOSE|BUILDKIT|BUILDX|LD|HARBOR_VALUE)_|(PATH|HOME|LANG|PWD|SHELL|TMPDIR)$")
+_ONE_NETWORK = "On Gaara all services of a task share one network."
+_BUSY_PORT = re.compile(r"address (is )?already in use|address in use|EADDRINUSE|port is already allocated", re.I)
 
 NOTICE = "Gaara: keep this computer on and online until the run ends. Harbor runs here and the results pass through it."
 LONG_NOTICE = ("Gaara: the agent may run for {hours:g} hours, and this computer has to stay on for all of it. "
@@ -114,20 +139,21 @@ _HINTS = {
 _HINT = {name: hint for hint, names in _HINTS.items() for name in names.split()}
 
 # Errors that waiting does not solve.
-_FINAL = set("""not_logged_in key_no_right environment_not_found not_found no_credit low_credit payment_required
+_FINAL = set("""not_logged_in key_no_right environment_not_found not_found no_credit low_credit payment_required plan_required
 vm_paused_no_credit account_suspended spending_limit permission_denied invalid_request not_supported
 command_record_limit sandbox_stopped sandbox_failed not_open payments_closed network_blocked size_restricted
-stored_limit key_limit traffic_limit name_taken file_not_found is_directory not_directory too_large""".split())
+stored_limit key_limit traffic_limit name_taken file_not_found is_directory not_directory too_large network_not_allowed""".split())
 # Errors that waiting may solve: no room now, or something that is not ready yet.
 _MEMORY = "memory_limit"  # The VMs of this account use all the memory it may have at once. The limit is in MB.
 _FULL = {"server_busy", "running_limit", "capacity", "small_available", _MEMORY}
-_SOON = set("""creates_paused too_many_requests rate_limited internet_pending not_ready sandbox_busy state_change_limit
+_SOON = set("""creates_paused start_limit too_many_requests rate_limited internet_pending not_ready sandbox_busy state_change_limit
 network_unverified server_unreachable server_error timeout""".split())
 # After these an order can still become a VM.
 _UNSURE = {"timeout", "server_unreachable", "server_error", "not_ready"}
-_LOST = {_LOST_CREATE}  # What the client says then.
+# What the client says then, and what a trial says. It deletes such a VM, so nobody can get it later.
+_LOST = {_LOST_CREATE: "Gaara did not answer.", _STARTING: "It was still starting."}
 # Errors that say something about one file or one request. After all other final ones the VM is of no more use.
-_ASKED = {"file_not_found", "is_directory", "not_directory", "too_large", "invalid_request", "not_supported"}
+_ASKED = {"file_not_found", "is_directory", "not_directory", "too_large", "invalid_request", "not_supported", "network_not_allowed"}
 
 _INSTALL = """set -eu
 export DEBIAN_FRONTEND=noninteractive
@@ -154,6 +180,42 @@ done
 tail -n 20 /var/log/harbor-docker.log
 exit 1
 """
+
+# Compose reads the task's files, the program changes what it made of them, and Compose runs that. All of it stays in memory:
+# it holds the values of variables. The arguments: the program, the way out, the project, how many words the order has, the
+# order, and the call of Compose with all files.
+_CHANGED = """way=$1 name=$2 count=$3; shift 3
+order=("${@:1:$count}"); shift "$count"
+project=$("$@" config --format json) || exit
+project=$(printf %s "$project" | python3 -ISc "$0" "${order[0]}" "$way") || { code=$?; printf '%s\\n' "$project"; exit $code; }
+printf %s "$project" | docker compose --project-name "$name" --project-directory "$PWD" -f - "${order[@]}"
+"""
+# The services that do not run, with their last lines. The arguments: the project, and how many seconds to wait first.
+_ENDED = """set -o pipefail
+sleep "$1"
+docker ps --all --filter "label=com.docker.compose.project=$0" \\
+  --format '{{.ID}}|{{.Label "com.docker.compose.service"}}|{{.Status}}' |
+while IFS='|' read -r id name status; do
+  case $status in "Exited (0)"*) continue;; Exited*|Restarting*|Dead*|*unhealthy*) ;; *) continue;; esac
+  echo "The service $name: $status. Its last lines:"
+  docker logs --tail 12 "$id" 2>&1
+done
+"""
+
+# Before a snapshot: nothing of a trial may be in the VM, no login and no container. Docker ends, so that its files are whole.
+_REST = f"""[ ! -e {_LOGIN} ] && [ -z "$(docker ps --all --quiet)" ] || exit 1
+rm -rf {_COMPOSE}
+pid=$(cat /var/run/docker.pid) && kill "$pid" || exit 1
+for _ in $(seq 120); do
+  kill -0 "$pid" 2>/dev/null || {{ sync; exit 0; }}
+  sleep 0.25
+done
+exit 1
+"""
+# What the images in the VM are made of. The same content has the same words here, whatever its name and its time are.
+_LAYERS = """set -o pipefail
+docker image ls --quiet --no-trunc | sort -u |
+xargs -r docker image inspect --format '{{json .RootFS.Layers}}' | sort -u"""
 
 
 def _source(volume):
@@ -185,7 +247,35 @@ def _hide(text, values, least=6):
     return re.sub(pattern, "***", text) if pattern else text
 
 
+def _rule(policy):
+    """Harbor's policy in the words of the service."""
+    if policy.network_mode == NetworkMode.PUBLIC:
+        return {"internet": True}
+    kinds = {NetworkAllowlistEntryType.HOSTNAME: "domains", NetworkAllowlistEntryType.WILDCARD_HOSTNAME: "domains"}
+    found = {}
+    for host in policy.allowed_hosts:
+        found.setdefault(kinds.get(classify_network_allowlist_entry(host), "cidrs"), []).append(host)
+    return {"network": found} if found else {"internet": False}
+
+
+def _places(network):
+    """What a list allows, in one form: the service writes names small and ranges with their first address."""
+    names = {str(name).lower().rstrip(".") for name in network.get("domains") or ()}
+    return names | {str(ipaddress.ip_network(place, strict=False)) for place in network.get("cidrs") or ()}
+
+
+def _confirms(info, body):
+    """Whether the VM that the service describes has exactly this rule. Without a clear answer it does not count."""
+    try:
+        has = _places(info.get("network") or {})
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return info.get("internet") is (body.get("internet") is not False) and has == _places(body.get("network") or {})
+
+
 _POOL = ThreadPoolExecutor(max_workers=256, thread_name_prefix="gaara-harbor")
+# A start can wait long, for room or for the trial that makes the snapshot. That one needs threads too, so these are apart.
+_STARTS = ThreadPoolExecutor(max_workers=256, thread_name_prefix="gaara-harbor-start")
 _SAID = set()
 _SAYING = threading.Lock()
 _OPEN = set()
@@ -235,13 +325,21 @@ def _leave():
 class GaaraOptions(DockerOptions):
     """Options for --ek NAME=VALUE."""
 
-    keep_containers: bool = Field(default=False, description="Keep the VM after the trial until its lifetime ends.")
+    keep_containers: bool = Field(default=False, description="Keep the VM after the trial, paused, for up to 24 hours.")
     size: Optional[str] = Field(default=None, description="VM size by name. By default the smallest that fits the task.")
     registry: Optional[str] = Field(default=None, description="Image registry to log in to. By default Docker's own.")
     registry_user: Optional[str] = Field(default=None, description="User name for the image registry.")
     registry_password_env: Optional[str] = Field(
         default=None, description="NAME of the environment variable on this computer that holds the password.")
+    docker_login: bool = Field(
+        default=False, description="Use the logins in Docker's file on this computer, for the registries of the task's images.")
+    docker_hub_mirror: bool = Field(
+        default=True, description="Load public images of Docker Hub through mirror.gcr.io. Never with a registry login.")
+    cache: bool = Field(
+        default=False, description="Keep a snapshot of each task's images in your account. Its later trials start from it.")
     ignore_disk: bool = Field(default=False, description="Start a task that asks for more disk than the VM has.")
+    gaara_sign_in: Optional[bool] = Field(
+        default=None, description="With false, the gaara command inside the task's VMs is not signed in. Without it the service decides.")
 
     @model_validator(mode="after")
     def _login(self):
@@ -458,9 +556,16 @@ class _Machine:
     verifier = False  # The VM of a separate verifier. It starts when the agent's VM is gone.
     lost = None  # Why this VM cannot be used any more, if it was lost before its work was done.
     brief = False  # One try for each request.
+    cache = None  # The snapshot of the task, if the option is on.
+    restored = False  # Whether this VM comes from it, so that its images are there already.
+    ruled = False  # Whether the task needs a network rule that the service sets and changes while the VM runs.
+    reach = ""  # What the last rule leaves of the VM's internet, in a sentence. Empty for all of it.
+    sign_in = None  # As in create(): only False is sent. Signed in is what the service does by itself.
 
     def __init__(self, logger, title):
         self.tag = uuid.uuid4().hex
+        self.job = self.tag  # A standalone machine has no sibling trials.
+        _harbor_cache.TAGS.add(self.tag)
         self.name = f"harbor-{re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')[:22] or 'task'}-{self.tag[:8]}"
         self.logger = logger
         self.box = self.client = self.size = self.most = self.unfit = None
@@ -481,7 +586,8 @@ class _Machine:
     def choose(self, needs, wanted):
         """Pick a size from what the service offers this account. Returns what create needs for it."""
         config = self.config
-        sizes = [row for row in config.get("sizes") or () if isinstance(row, dict) and row.get("size")]
+        sizes = [row for row in config.get("sizes") or ()
+                 if isinstance(row, dict) and row.get("size") and row.get("fits") is not False]
         account = Client()
         account._base = account._base.removesuffix("/sandboxes")
         try:
@@ -489,7 +595,7 @@ class _Machine:
         except (KeyError, TypeError, ValueError):
             limits = {}
         except GaaraError as error:
-            if error.code in _SOON:
+            if error.code in _SOON or error.code == "plan_required":
                 raise
             limits = {}  # An older service refuses a size only when the VM is created.
         allowed, self.most = limits.get("max_sizes"), limits.get("max_running")
@@ -504,11 +610,13 @@ class _Machine:
             return f"{row['size']} ({', '.join(f'{row[key]} {unit}' for key, unit in units.items() if row.get(key))})"
 
         cpus, memory, storage = (needs[name] or 0 for name in ("cpus", "memory", "storage"))
+        beside = needs.get("beside") or 0  # MB for the task's other services.
         texts = {"vcpu": f"{cpus:g} CPU{'s' * (cpus != 1)}", "memory_mb": f"{memory} MB memory", "disk_gb": f"{storage} MB disk"}
         least = {"vcpu": cpus, "memory_mb": memory and memory + RESERVE_MB, "disk_gb": storage / 1024}
 
-        def lacks(row):
-            return [texts[key] for key, asked in least.items() if row.get(key) and asked > row[key]]
+        def lacks(row, more=0):
+            asked = {**least, "memory_mb": memory + more and memory + more + RESERVE_MB}
+            return [texts[key] for key, amount in asked.items() if row.get(key) and amount > row[key]]
 
         asks = ", ".join(texts[key] for key in ("vcpu", "memory_mb") if least[key])
         if wanted:
@@ -519,8 +627,14 @@ class _Machine:
             short = lacks(row)
             why = f"Chosen by hand. A task asks for more: {', '.join(short)}." if short else "Chosen by hand."
         else:
-            row = next((row for row in sizes if not lacks(row)), None)
+            row = next((row for row in sizes if not lacks(row, beside)), None)
             why = f"The smallest that fits a task with {asks}." if asks else "The smallest, the task asks for nothing."
+            if beside:
+                why = f"{why.removesuffix('.')}. Its other services count with {beside} MB."
+                if row is None and (row := next((row for row in reversed(sizes) if not lacks(row)), None)):
+                    why = (f"It fits a task with {asks}. " if asks else "") + (
+                        f"The task's other services may use {beside} MB more, and no size of this account has that much. If they "
+                        "really need it, the memory gets full.")
             # Those with too little disk and enough of the rest, the one with most disk first.
             near = sorted((row for row in sizes if lacks(row) == [texts["disk_gb"]]), key=lambda row: -row["disk_gb"])
             if row is None and near and needs.get("ignore_disk"):
@@ -551,40 +665,101 @@ class _Machine:
         return (f"The task asks for {round(asked / 1024, 1):g} GB disk, the Gaara VM has {there} GB. It starts anyway, as "
                 "ignore_disk says. If its images and files need more, it fails with a full disk.")
 
+    def _wait_for_lifetime(self, since, until):
+        # The service can leave time limits off its list for a while.
+        with _SAYING:
+            seen = ("lifetime", self.job) in _SAID
+        deadline = until if seen else min(until, since + 30)
+        left = deadline - time.monotonic()
+        if left > 0:
+            _once(("waiting-lifetime", self.job), self.logger.warning, "Gaara cannot confirm VM lifetimes yet. Waiting.")
+            if self.closing.wait(min(5, left)):
+                return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("The Gaara VM did not start. This server could not confirm support for VM lifetimes. "
+                               "Harbor requires a time limit for every VM.") from None
+        return deadline
+
     def open(self, needs, wanted, until):
         with self.lock:
             self.client = Client()
-            began, order, failed, alone = time.monotonic(), None, 0, None
+            self.client._given_up = self.closing.is_set
+            missing_since = check_until = None
+            began, order, failed, alone, snapshot = time.monotonic(), None, 0, None, None
             while not self.closing.is_set():
                 sent = False
                 try:
                     if order is None:
-                        self.config = self.client._request("GET", "/api/config", config="create")
+                        self.config = self.client._request("GET", "/api/config", config="create", deadline=check_until)
+                        if _create_options.feature(self.config, "lifetime"):
+                            with _SAYING:
+                                _SAID.add(("lifetime", self.job))
                         for word in ("command_env", "lifetime", "labels"):
                             _create_options.require(self.config, word)
+                        if any(machine.ruled for machine in (self, *(row[0] for row in self.later))) and not self.can_rule:
+                            raise Refused("The task needs an allowlist, or another network rule for the agent or the verifier. "
+                                          "This Gaara server cannot change the network of a running VM yet. No VM was started.")
                         order = self.choose(needs, wanted)
+                        if self.sign_in is False:
+                            order["gaara_sign_in"] = False
+                            if not _create_options.feature(self.config, "self-key"):
+                                _once(("sign_in",), self.logger.warning, "gaara_sign_in: on this Gaara server the gaara command is "
+                                      "not signed in inside any VM, so the option changes nothing.")
                         self.look_ahead()
                         _OPEN.add(self)
+                        if self.cache:
+                            snapshot = self.cache.find(self.client, f"{order['size']} {self.size.get('disk_gb')}", until)
+                            if snapshot:
+                                order["from_snapshot"] = snapshot
+                            if self.closing.is_set():
+                                continue  # The search can wait long for another trial.
                     else:
                         # An order without a good answer can still become a VM, even minutes later. Two would cost twice.
                         self.sweep()
                     self.asking = sent = True
                     self.unseen += 1
                     try:
+                        # With a lifetime of its own a VM has no auto-stop, unless the account has a limit.
                         self.box = self.client.create(self.name, timeout=self.lifetime, internet=True,
                                                       labels={"harbor": self.tag}, _deadline=until + 20, **order)
                     finally:
                         self.asking, self.late = False, time.monotonic() + LATE
                     self.saw(self.box.id)
+                    self.restored = "from_snapshot" in order
                     return
                 except GaaraError as error:
                     if error.sandbox_id:
                         self.saw(error.sandbox_id)
                     elif sent and error.code not in _UNSURE:
                         self.unseen -= 1
+                    # The initial check, the SDK's second check and the server itself can each see the gap.
+                    # Keep any chosen snapshot. The SDK checks the features again before posting the order.
+                    timed_out = order is None and check_until is not None and error.code == "timeout"
+                    if timed_out or (not error.sandbox_id and error.code == "not_supported" and error.message in (
+                            "This server doesn't support lifetime.",
+                            "This server doesn't support sandbox time limits. No sandbox was created.",
+                            "Lifetime limits are unavailable on this VM server.")):
+                        if missing_since is None:
+                            missing_since = time.monotonic()
+                        check_until = self._wait_for_lifetime(missing_since, until)
+                        continue
+                    missing_since = check_until = None
+                    if snapshot and error.code in _FULL:
+                        # A snapshot is on one server. Without it another server can have room, so each try asks for both.
+                        if order.pop("from_snapshot", None):
+                            continue
+                        order["from_snapshot"] = snapshot
+                    elif (order and "from_snapshot" in order and error.code != "plan_required"
+                          and (error.code not in _SOON or error.sandbox_id)
+                          and not self.closing.is_set()):  # A stop also ends the wait for a VM that is fine.
+                        self.logger.debug(f"The snapshot {self.cache.name} was not used ({error.code}). {error.message}")
+                        self.cache.forget()
+                        del order["from_snapshot"]
+                        snapshot = None
+                        continue
                     if error.code == "not_supported" and isinstance(error.__context__, GaaraError):
                         error = error.__context__  # The settings could not be read. This is why.
-                    text = "Gaara did not answer." if error.message in _LOST else error.message
+                    text = _LOST.get(error.message, error.message)
                     whose = "the verifier's" if self.verifier else "another"
                     never = error.code in ("running_limit", _MEMORY) and error.limit == 0
                     if error.code == _MEMORY and self.fits(error) == 0:
@@ -596,7 +771,8 @@ class _Machine:
                     if never or error.code in _FINAL - {"name_taken"} or failed >= 4:
                         raise RuntimeError(f"The Gaara VM did not start. {text}") from None
                     now = time.monotonic()
-                    again = now + min(60, max(1, error.retry_after or 5))
+                    pause = max(1, error.retry_after or 5)
+                    again = now + (pause if error.reason == "start_limit" or error.code == "start_limit" else min(60, pause))
                     others = self.others(until) if full and (error.code == _MEMORY or 1 in (self.most, error.limit)) else None
                     if error.code != _MEMORY or others is not False:
                         alone = None
@@ -609,9 +785,9 @@ class _Machine:
                         advice = self.advice(error, others)
                         if alone is None:
                             _once(("full", self.verifier), self.logger.warning,
-                                  f"Gaara has no room for {whose} VM right now ({error.code}). Waiting. {advice}")
+                                  f"Gaara has no room for {whose} VM right now. Waiting. {advice}")
                         _once(("full", self.verifier, error.code), self.logger.debug, f"The service's answer: {error.code}. {text}")
-                    else:
+                    elif not self.closing.is_set():
                         _once(("soon", error.code), self.logger.warning, f"The Gaara VM cannot start yet. {text} Waiting.")
                 if again >= until:
                     waited = f"{max(1, round((time.monotonic() - began) / 60))} min"
@@ -624,6 +800,33 @@ class _Machine:
                     raise RuntimeError(f"The Gaara VM did not start within {waited}. {text} {longer}")
                 self.closing.wait(max(0, again - time.monotonic()))
             raise _Stopped("The trial was stopped before its VM started.")
+
+    @property
+    def can_rule(self):
+        return _create_options.feature(self.config, _RULES)
+
+    def rule(self, body):
+        """Set the VM's network rule and see that it holds. It is kept outside the VM, so nothing in it can change that."""
+        until, attempt = time.monotonic() + RULE_WAIT, 0
+        while True:
+            try:
+                with self.alone():
+                    if _confirms(self.box._invoke("PUT", "/network", body), body):
+                        self.reach = ("Its internet access is limited to the task's list, as in the last part of the trial. "
+                                      if "network" in body else "" if body["internet"] else
+                                      "Its internet access is off, as in the last part of the trial. ")
+                        return
+                raise GaaraError("server_error", "The service did not confirm the rule.")
+            except GaaraError as error:
+                attempt += 1
+                if self.closing.is_set():
+                    raise _Stopped("The trial was stopped.") from None
+                if error.code in _FINAL and attempt >= 3 or time.monotonic() >= until:
+                    if error.code in _FINAL - _ASKED:
+                        self.lost = f"The Gaara VM {self.name} refused a call. {error.message} {self.reason(time.time())}"
+                    raise RuntimeError(f"The network rule of the Gaara VM {self.name} could not be set, so the trial does not go "
+                                       f"on. {error.message}") from None
+                self.closing.wait(max(0.5, min(10, error.retry_after or attempt)))
 
     def look_ahead(self):
         """Refuse a task now if its verifier could not start later, when the agent's work is done."""
@@ -707,14 +910,21 @@ class _Machine:
                 self.saw(box.id)
 
     def renew(self):
-        """The start of a command also holds the VM for a moment, and a copy starts many. Then ask again at once."""
-        with self.alone():
+        """The start of a command also holds the VM for a moment, and a copy starts many. Then ask again at once.
+
+        Extending the lifetime of a VM does not extend its auto-stop time.
+        """
+        def patiently(act):
             for left in range(9, -1, -1):
                 try:
-                    return self.box.set_lifetime(timeout=self.lifetime)
+                    return act()
                 except GaaraError as error:
                     if error.code != "sandbox_busy" or not left or self.closing.wait(0.3):
                         raise
+        with self.alone():
+            stops = patiently(lambda: self.box.set_lifetime(timeout=self.lifetime)).get("stops_in")
+            if type(stops) is int and stops < STOPS:
+                patiently(lambda: self.box.extend(STOPS))
 
     @contextlib.contextmanager
     def alone(self):
@@ -752,6 +962,8 @@ class _Machine:
     def delete(self, wait=300):
         """Delete the VM, also when the answer to its creation was lost. Then it can appear only after the first look."""
         self.closing.set()
+        if self.cache:
+            self.cache.leave()  # Others may wait for a snapshot that will not come any more.
         with self.lock:
             if self not in _OPEN:
                 return
@@ -782,7 +994,23 @@ class _Machine:
                 time.sleep(min(10, attempt))
 
     def keep(self):
+        """Leave the VM to the user, paused. Returns whether that worked, and how long the VM stays."""
         _OPEN.discard(self)
+        if self.cache:
+            self.cache.leave()
+
+        def done(act):
+            for left in range(9, -1, -1):
+                try:
+                    act()
+                    return True
+                except GaaraError as error:
+                    if error.code not in _SOON or not left:
+                        self.logger.debug(f"The VM {self.name} could not be prepared for later ({error.code}). {error.message}")
+                        return False
+                    time.sleep(max(1, min(5, error.retry_after or 1)))
+        longer = done(lambda: self.box.set_lifetime(timeout=KEPT))
+        return done(self.box.pause), KEPT if longer else self.lifetime
 
     # Calls
     def retry(self, act, part=False):
@@ -833,7 +1061,9 @@ class _Machine:
             facts = {}
         words = {"timeout": "It reached the end of its lifetime.", "idle_timeout": "It was deleted because it was idle.",
                  "requested": "It was deleted by a request, for example in the dashboard."}
-        said = facts.get("failure") or facts.get("pause_message") or words.get(facts.get("end_reason"))
+        alone = facts.get("state") == "stopped" and facts.get("stop_reason") == "auto_stop"
+        said = (facts.get("failure") or facts.get("pause_message") or words.get(facts.get("end_reason"))
+                or alone and "It stopped by itself after its auto-stop time.")
         if not isinstance(said, str) or not said.isprintable() or len(said) > 300:
             said = f"There was no good answer since {_when(since)}."
         return f"{said} {self.saver.lost() if self.saver else ''}".strip()
@@ -848,10 +1078,21 @@ class _Machine:
         if len(body["env"]["HARBOR_CALL"]) > CALL + 5000:
             raise ValueError("The environment variables of one command are over 60 KB.")
 
+        asked = None
+
         def act(attempt):
+            nonlocal asked
             self.calls[0] += 1
-            reply = _call(line.invoke if line else self.box._invoke, "POST", "/exec", body,
-                          poll=self.brief or self.rows > 0)  # The client repeats a refused call itself, and nobody hears of it.
+            asked = asked or time.monotonic()
+            try:
+                reply = _call(line.invoke if line else self.box._invoke, "POST", "/exec", body,
+                              poll=self.brief or self.rows > 0)  # The client repeats a refused call itself, and nobody hears of it.
+            except GaaraError as error:
+                # With this ID the answer stays the same. The helper can do every call twice, but a first one that starts late
+                # could undo what came after it. So an unknown one gets a minute, twice the time that a call can take.
+                if error.code == "output_lost" or error.code == "outcome_unknown" and time.monotonic() - asked >= 2 * body["timeout"]:
+                    body["command_id"], asked = str(uuid.uuid4()), None
+                raise
             if reply.get("exit_code") != 0:
                 # Only errors of the system are safe to show. Others could repeat what the helper was given.
                 last = (reply.get("stderr") or "").strip().rpartition("\n")[2]
@@ -878,7 +1119,9 @@ class _Machine:
             return act(*args, **kwargs)
 
     def end(self, name):
-        self.call({"id": name, "stop": True, "wait": 15})
+        """Stop a job. Returns whether it has ended."""
+        end = self.call({"id": name, "stop": True, "wait": 15, "enough": 2**60})["exit"]
+        return bool(end) and end.get("ended") != "lost"
 
     @contextlib.contextmanager
     def copies(self):
@@ -1336,6 +1579,24 @@ class Gaara(DockerEnvironment):
     def type():
         return "gaara"
 
+    def _validate_gpu_support(self):
+        if self._effective_gpus > 0:  # Harbor's own sentence sends the user somewhere else.
+            raise Refused(NO_GPU)
+
+    def _asks_for_gpu(self):
+        """Whether a Compose file of the task wants one. A file that cannot be read is left to the checks after this one."""
+        for path in self._user_compose_paths():
+            with contextlib.suppress(AttributeError, KeyError, OSError, TypeError, ValueError, yaml.YAMLError):
+                for service in yaml.safe_load(path.read_text())["services"].values():
+                    service = service or {}
+                    if service.get("gpus") or service.get("runtime") == "nvidia":
+                        return True
+                    deploy = service.get("deploy") or {}
+                    devices = ((deploy.get("resources") or {}).get("reservations") or {}).get("devices") or ()
+                    if any("gpu" in (device.get("capabilities") or ()) for device in devices):
+                        return True
+        return False
+
     @classmethod
     def parse_options(cls, kwargs=None):
         known = set(GaaraOptions.model_fields)
@@ -1350,6 +1611,9 @@ class Gaara(DockerEnvironment):
         if not os.environ.get("GAARA_API_KEY"):
             raise SystemExit("Set GAARA_API_KEY to a Gaara API key and try again.")
         cls._password(options)
+        if options.docker_login and not _harbor_images.docker_file().is_file():
+            raise SystemExit(f"docker_login needs the file {_harbor_images.docker_file()}. The command docker login makes it. "
+                             "Or use registry_user and registry_password_env.")
         _once("notice", _print, NOTICE)
 
     @staticmethod
@@ -1361,15 +1625,25 @@ class Gaara(DockerEnvironment):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._made_with = kwargs
+        self._given, self._hidden = None, []  # Values for the task's Compose files, and logins that no text may show.
         super().__init__(*args, **kwargs)
+        policies = [self._network_policy, *self._phase_network_policies]
+        # Without this one rule holds from the start to the end, and Docker keeps it: the container has a network or none.
+        self._ruled = not self._networks and any(
+            policy.network_mode == NetworkMode.ALLOWLIST or policy != policies[0] for policy in policies)
         if kwargs.get("logger"):
             kwargs["logger"].addFilter(_NoVM.once())
         self._platform = _Transfer(self)
         self._image_build_locks = {}  # Each VM builds for itself, so trials need not wait for each other.
         self._machine = _Machine(self.logger, self.environment_name)
+        self._machine.job = self.trial_paths.trial_dir.resolve().parent
+        self._machine.ruled, self._machine.sign_in = self._ruled, self.options.gaara_sign_in
         self._tasks = set()
         self._renewal = self._saving = None
         self._commands = 0  # Commands of Harbor that run now.
+        self._loaded = False  # Whether the images of the task's other services were asked for.
+        self._had = None  # What the images of the snapshot are made of.
+        self._begun = set()  # Jobs in the VM of which nobody knows yet that they have ended.
 
     def _requires_egress_control(self, **policies: Any) -> bool:
         return self._networks and super()._requires_egress_control(**policies)
@@ -1378,7 +1652,9 @@ class Gaara(DockerEnvironment):
     def capabilities(self):
         own = {"windows": False, "mounted": False}
         if not self._networks:
-            own["disable_internet"] = True
+            own.update(dict.fromkeys((
+                "disable_internet", "network_allowlist", "network_allowlist_hostnames", "network_allowlist_wildcard_hostnames",
+                "network_allowlist_ipv4_addresses", "network_allowlist_ipv4_cidrs", "dynamic_network_policy"), True))
         return super().capabilities.model_copy(update=own)
 
     def _trial(self):
@@ -1447,9 +1723,22 @@ class Gaara(DockerEnvironment):
         if not self._is_verifier() and len(trial) > 43 and any(len(f"{trial}__verifier__{name}") > 63 for name in names):
             raise Refused(f"The trial name {trial} is too long for a task with a separate verifier. Use at most 43 characters. "
                           "No VM was started.")
-        if self._uses_compose and not self._networks and not self._only_main():
-            raise Refused("Gaara runs tasks with one container. This task brings its own Docker Compose file. "
-                          "No VM was started.")
+        if self._asks_for_gpu():
+            raise Refused(NO_GPU)
+        if self._shared:
+            try:
+                reason = _harbor_services.problem(self._files.project(), self._offline, self._files.exposes())
+            except yaml.YAMLError as error:
+                mark = getattr(error, "problem_mark", None)
+                raise Refused(f"The task's Compose file cannot be read{f', line {mark.line + 1}' if mark else ''}. "
+                              "No VM was started.") from None
+            except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+                self.logger.debug(f"The task's Compose files could not be checked here ({type(error).__name__}).")
+                reason = None  # Compose in the VM reads them again and says what is wrong.
+            if reason:
+                raise Refused(f"{reason} {_ONE_NETWORK} No VM was started.")
+        if any(len(policy.allowed_hosts) > MOST_HOSTS for policy in (self._network_policy, *self._phase_network_policies)):
+            raise Refused(f"The task's allowlist has more than {MOST_HOSTS} entries. No VM was started.")
         mounts = [mount.get("source") for mount in self._host_mounts if mount.get("type") == "bind"]
         for source in mounts + self._outside():
             raise Refused(f"The mount of {source} needs a folder of this computer in the VM. "
@@ -1460,12 +1749,48 @@ class Gaara(DockerEnvironment):
 
     def _only_main(self):
         """A Compose file that only changes main is still one container. Networks, variables and other files need more."""
-        return self._user_service_explicit_networking() == {MAIN_SERVICE_NAME: False} and not any(
-            re.search(r"\$|\b(include|extends)\b", path.read_text()) for path in self._user_compose_paths())
+        try:
+            return self._user_service_explicit_networking() == {MAIN_SERVICE_NAME: False} and not any(
+                re.search(r"\$|\b(include|extends)\b", path.read_text()) for path in self._user_compose_paths())
+        except yaml.YAMLError:
+            return False  # It has tags of Compose, or it is broken.
+
+    @functools.cached_property
+    def _shared(self):
+        """Whether the task's Compose files need the way for several services."""
+        return self._uses_compose and not self._networks and not self._only_main()
+
+    @property
+    def _offline(self):
+        """Whether Docker itself keeps the containers without a network, from the start to the end."""
+        return self._network_disabled and not self._ruled
+
+    def _logs(self):
+        """Harbor's log folders by the names that Compose files use for them. The host is the VM."""
+        found = {}
+        for name, target in legacy_log_mount_env_vars(self._mounts, host_value="target").items():
+            found[name] = f"{_LOGS}/{target.rstrip('/').rpartition('/')[2]}" if name.startswith("HOST_") else target
+        return found
+
+    @functools.cached_property
+    def _files(self):
+        known = {**self._env_vars.to_env_dict(include_os_env=False), **self._logs(), "CONTEXT_DIR": _TASK}
+        files = _harbor_files.ComposeFiles(self.environment_dir, self._user_compose_paths(), known)
+        files.given = self._values(files)
+        return files
 
     def _outside(self):
         """Mounts in the Compose files from outside the task's environment folder. In the VM they would be empty."""
         root, found = self.environment_dir.resolve(), []
+        if self._shared:
+            for volume, folder, text in self._files.mounts():
+                source = _source(volume)
+                here = os.path.normpath(source)
+                if any(f"{here}/".startswith(f"{path}/") for path in (_LOGS, _TASK)):
+                    continue
+                if "$" in source or _leaves(source, folder, root):
+                    found.append(text if "$" in text else source)  # What a variable holds is not shown.
+            return found
         for path in self._user_compose_paths():
             for service in ((yaml.safe_load(path.read_text()) or {}).get("services") or {}).values():
                 for volume in (service or {}).get("volumes") or ():
@@ -1485,8 +1810,8 @@ class Gaara(DockerEnvironment):
         return own if own is not None else trial.get("timeout_multiplier", 1)
 
     # Threads
-    async def _thread(self, act, *args):
-        return await asyncio.get_running_loop().run_in_executor(_POOL, act, *args)
+    async def _thread(self, act, *args, pool=None):
+        return await asyncio.get_running_loop().run_in_executor(pool or _POOL, act, *args)
 
     async def _finish(self, act, *args, wait=20):
         """Let this end even if the trial is cancelled, but do not hold the trial for long."""
@@ -1501,6 +1826,7 @@ class Gaara(DockerEnvironment):
         """Run one command to its end. It goes on in the VM while the connection is away."""
         machine, name = self._machine, uuid.uuid4().hex
         chunks, line, offset, calls = [], bytearray(), 0, 0
+        self._begun.add(name)
         try:
             request = await self._thread(machine.begin, name, spec)
             while True:
@@ -1523,8 +1849,9 @@ class Gaara(DockerEnvironment):
                     break
         except BaseException:
             if not machine.closing.is_set():
-                await self._finish(machine.end, name)
+                await self._finish(self._end, name)
             raise
+        self._begun.discard(name)
         machine.received.append(name)
         end = reply["exit"]
         if end.get("ended") == "timeout":
@@ -1532,6 +1859,14 @@ class Gaara(DockerEnvironment):
         if end.get("error"):
             raise RuntimeError(end["error"])
         return ExecResult(stdout=b"".join(chunks).decode(errors="replace") or None, return_code=end["code"])
+
+    def _end(self, name):
+        """End a job and see that it has ended. What a command has left running stays, for example a server for the tests."""
+        for _ in range(4):
+            if self._machine.end(name):
+                self._begun.discard(name)
+                return
+        raise RuntimeError(f"A command in the Gaara VM {self._machine.name} does not end.")
 
     async def _script(self, text, env=None, timeout=None):
         return await self._job({"kind": "run", "argv": ["bash", "-c", text], "env": {**_SYSTEM, **(env or {})},
@@ -1638,30 +1973,76 @@ class Gaara(DockerEnvironment):
             raise
 
     # Docker Compose in the VM
-    def _network(self):
+    @property
+    def _closes(self):
+        """Whether the VM has a network rule before its container starts. Then nothing can be loaded or built any more."""
+        return self._ruled and not self._network_is_public or self._offline and self._machine.can_rule
+
+    def _network(self, command):
         """More Compose files for the VM's network."""
         if self._networks:
             return {}
-        main = {"network_mode": "none" if self._network_disabled else "host"}
+        if self._shared:  # The program in the VM gives all services their network.
+            logs = self._logs()
+            if not self._files.named() & logs.keys():
+                return {}
+            # Other services share the log folders with main, so main gets the same folders of the VM.
+            volumes = [{"type": "bind", "source": path, "target": logs[name.replace("HOST_", "ENV_", 1)],
+                        "bind": {"create_host_path": True}} for name, path in logs.items() if name.startswith("HOST_")]
+            return {"docker-compose-logs.json": json.dumps({"services": {MAIN_SERVICE_NAME: {"volumes": volumes}}})}
+        main = {"network_mode": "none" if self._offline else "host"}
         if not self._use_prebuilt:
             main["build"] = {"network": "host"}
+            if self._closes:
+                main["image"] = "harbor-main"  # The start takes what the build made. This name fits every trial.
+        if self._closes and command != "pull":
+            main["pull_policy"] = "missing"  # Else the start would build or load again, and the registry is out of reach.
         return {"docker-compose-network.json": json.dumps({"services": {MAIN_SERVICE_NAME: main}})}
 
     _DAEMON = {"bridge": "none", "iptables": False, "ip6tables": False, "storage-driver": "overlay2",
                "features": {"containerd-snapshotter": False}, "exec-opts": ["native.cgroupdriver=cgroupfs"],
                "max-concurrent-downloads": 10}  # With pigz, big images are ready in about half the time.
 
-    def _values(self):
-        """Values for names in the task's own Compose files."""
-        return {}
+    def _values(self, files=None):
+        """Only what the task's Compose files name. As with Docker here, this computer's values win over the task's."""
+        if not self._shared:
+            return {}
+        if self._given is None:
+            files = files or self._files
+            names = {name for name in files.named() - files.known.keys() if not _OURS.match(name)}
+            here = {name: value for name, value in os.environ.items() if name in names}
+            own = {**self._compose_task_env, **self._persistent_env, **here}
+            self._given = {name: str(value) for name, value in own.items() if name in names}
+            if here:
+                _once(("named", *sorted(here)), self.logger.warning,  # A task from somebody else could name any of them.
+                      "The task's Compose files name variables that are set on this computer. The VM gets them: "
+                      f"{', '.join(sorted(here))}. Their values are not shown.")
+        return self._given
 
     def _setup(self):
         """The script that starts Docker in the VM, and its values."""
-        return _INSTALL + _START, {"DAEMON": json.dumps(self._DAEMON)}
+        daemon = self._DAEMON
+        # Docker sends a login for Docker Hub to a copy of it too. What the copy does not have, it gets from Docker Hub by itself.
+        if self.options.docker_hub_mirror and not (self.options.registry_user or self.options.docker_login):
+            daemon = {**daemon, "registry-mirrors": [_COPY]}
+        return _INSTALL + _START, {"DAEMON": json.dumps(daemon)}
 
     async def _pull(self):
-        if self._use_prebuilt:
+        """The login to the registry is there only now, and after this the VM may have no way out. So get all images."""
+        if self._shared:
+            if self._use_prebuilt and self._files.builds()[0]:
+                await self._run_docker_compose_command(["build"])
+            await self._load()
+        elif self._use_prebuilt:
             await self._run_docker_compose_command(["pull", MAIN_SERVICE_NAME])
+
+    async def _load(self):
+        """Compose leaves out the images that it builds and those that the VM has. But a name can have a new image since the
+        snapshot, so then it asks for all of them once more."""
+        fresh = self._machine.restored and not self._loaded
+        self._loaded = True
+        await self._run_docker_compose_command(
+            ["pull", "--ignore-buildable", f"--policy={'always' if fresh else 'missing'}", "--quiet"])
 
     def _compose_call(self, command):
         root, files, paths = self.environment_dir.resolve(), {}, []
@@ -1682,29 +2063,69 @@ class Gaara(DockerEnvironment):
                     name: "${%s}" % names[name] for name in values}}}})
             paths.append(f"{_COMPOSE}/{number}-{path.name}")
             files[paths[-1]] = text
-        for name, text in self._network().items():
+        for name, text in self._network(command[0]).items():
             paths.append(f"{_COMPOSE}/{name}")
             files[paths[-1]] = text
         argv = ["docker", "compose", "--project-name", _sanitize_docker_compose_project_name(self.session_id),
                 "--project-directory", _TASK]
         for path in paths:
             argv += ["-f", path]
+        if self._shared:
+            env.update(self._logs())
+            argv = ["bash", "-c", _CHANGED, _SERVICES, "closed" if self._offline else "open",
+                    _sanitize_docker_compose_project_name(self.session_id), str(len(command)), *command, *argv]
+            command = []
         return {"kind": "run", "argv": argv + command, "env": env, "cwd": _TASK, "files": files}
 
     async def _run_docker_compose_command(self, command, check=True, timeout_sec=None, stdin_data=None, on_output=None):
         if stdin_data is not None:
             raise NotImplementedError("Input for Docker Compose is not supported.")
+        if command[0] == "build" and self._shared and self._machine.restored and not self._loaded:
+            await self._load()  # A build can start from one of them.
         result = await self._job({**self._compose_call(command), "timeout": timeout_sec or None}, on_output)
+        if self._shared and result.return_code == _harbor_services.REFUSED:
+            raise RuntimeError(f"{(result.stdout or '').strip().rpartition(chr(10))[2]} {_ONE_NETWORK}")
         if check and result.return_code:
-            raise RuntimeError(self._explain(f"docker compose {command[0]}", result))
+            text = self._explain(f"docker compose {command[0]}", result)
+            if self._shared and command[0] == "up":
+                text += await self._last_words()
+            raise RuntimeError(text)
         return result
 
+    async def _check_services(self):
+        """Compose waits until every service has started. One that ends right after that would leave a trial without it."""
+        text = await self._down(SETTLE)
+        if text:
+            raise RuntimeError(f"A service of this task does not run, so the trial does not go on.{text}")
+
+    async def _last_words(self):
+        """What the services said that did not start."""
+        try:
+            return await self._down(0)
+        except RuntimeError:
+            return ""
+
+    async def _down(self, seconds):
+        """The services that do not run and what they said last. Those that ended without an error had only one thing to do."""
+        found = await self._job({"kind": "run", "env": _SYSTEM, "timeout": 60, "argv": [
+            "bash", "-c", _ENDED, _sanitize_docker_compose_project_name(self.session_id), str(seconds)]})
+        if found.return_code:
+            raise RuntimeError(self._explain("The look at the task's services", found))
+        text = self._without_secrets(found.stdout or "").strip()[-3000:]
+        if _BUSY_PORT.search(text):
+            text += f"\n{_ONE_NETWORK} So two of them cannot use the same port."
+        return f"\n{text}" if text else ""
+
+    def _without_secrets(self, text):
+        return _hide(text, [*self._startup_env().values(), *self._compose_task_env.values(), *self._values().values(),
+                            *self._hidden])
+
     def _explain(self, what, result):
-        text = _hide(result.stdout or "", [*self._startup_env().values(), *self._compose_task_env.values(),
-                                           *self._values().values()]).strip()
+        text = self._without_secrets(result.stdout or "").strip()
         if re.search(r"toomanyrequests|pull rate limit", text, re.I):
             return ("The image registry's download limit is reached for this address. Use your own login: "
-                    "--ek registry_user=NAME --ek registry_password_env=VARIABLE. "
+                    "--ek registry_user=NAME --ek registry_password_env=VARIABLE, or --ek docker_login=true for the login that "
+                    "Docker has on this computer. "
                     f"Last output of {what}:\n{text[-1000:]}")
         return f"{what} failed in the VM with exit code {result.return_code}. Last output:\n{text[-4000:]}"
 
@@ -1750,8 +2171,111 @@ class Gaara(DockerEnvironment):
         found = (result.stdout or "").strip().lower()
         if not result.return_code and found not in ("", "linux"):
             raise RuntimeError(f"The image {image_name} is made for {found}. Gaara runs Linux images.")
+        # All images are there and no container runs yet.
+        if self._machine.restored:
+            await self._compare_images()
+        elif self._machine.cache and self._machine.cache.builds:
+            await self._save_images()
+        if self._closes:
+            await self._apply_network_policy(self._network_policy)
+
+    def _cache(self, force_build):
+        """The snapshot for this task. Everything that can change what is in it counts for its name."""
+        def say(key, text):
+            _once(key, self.logger.warning, text)
+        try:
+            loaded, given = [], set()
+            if self._shared:
+                loaded, given = self._files.builds()[1], self._files.building() & self._values().keys()
+            if given:
+                say(("cache", *sorted(given)), "cache: a build of this task gets values that are not in its files: "
+                    f"{', '.join(sorted(given))}. They would stay in a snapshot, so this task gets none.")
+                return None
+            ready = should_use_prebuilt_docker_image(
+                self.environment_dir, docker_image=self.task_env_config.docker_image, force_build=force_build)
+            return _harbor_cache.Cache(_harbor_cache.content(self.environment_dir, [
+                __version__, ready and self.task_env_config.docker_image, loaded, self._shared,
+                [path.read_text() for path in self.extra_docker_compose_paths],
+                self.options.gaara_sign_in is False,  # A VM from the snapshot of one without a sign-in has none either.
+                self._setup()[1]["DAEMON"],  # Docker could start with the settings in the snapshot, and send a login to the copy.
+            ]), say, self._machine.closing.is_set)
+        except Exception as error:  # A strange file. Its text could hold secret values, so only the kind of the error is shown.
+            say(("cache", "files"), f"cache: a task's files could not be read ({type(error).__name__}), so it gets no snapshot.")
+            return None
+
+    async def _save_images(self):
+        machine, began = self._machine, time.monotonic()
+        rest = await self._script(_REST, timeout=60)
+        if rest.return_code:
+            machine.cache.leave()
+            self.logger.warning("cache: the VM was not ready for a snapshot, so this task gets none.")
+        elif await self._thread(machine.cache.save, machine.box):
+            self.logger.info(f"cache: the images of this task are in the snapshot {machine.cache.name}. Its next trials start "
+                             f"from it. That took {time.monotonic() - began:.1f} s.")
+        ready = await self._script(*self._setup())
+        if ready.return_code:
+            raise RuntimeError(self._explain("The second start of Docker", ready))
+
+    async def _layers(self):
+        """What the images in the VM are made of. None if Docker does not say it."""
+        found = await self._script(_LAYERS, timeout=60)
+        return None if found.return_code else set((found.stdout or "").splitlines())
+
+    async def _compare_images(self):
+        """Harbor has loaded and built as without a snapshot. That was quick if nothing is new since then."""
+        now, name = await self._layers(), self._machine.cache.name
+        if self._had is None or now is None or now <= self._had:
+            _once(("restored", name), self.logger.info, f"cache: this task starts from the snapshot {name}.")
+        else:
+            _once(("new", name), self.logger.warning,
+                  f"cache: this task has newer images than its snapshot {name}, so each trial loads or builds that part again. "
+                  "Delete the snapshot in the dashboard, then the next run makes a new one.")
+
+    async def _apply_network_policy(self, network_policy):
+        """Harbor calls this when the next part of the trial has another rule. What ran under the old one ends first."""
+        for name in list(self._begun):
+            await self._thread(self._end, name)
+        await self._thread(self._machine.rule, _rule(network_policy))
+
+    def _registries(self):
+        """The registries that the images of this task come from."""
+        built, images = self._files.builds() if self._uses_compose else ([], [])
+        if self.task_env_config.docker_image:
+            images = [*images, self.task_env_config.docker_image]
+        if self._dockerfile_path.is_file():
+            built = [*built, self._dockerfile_path.read_text(errors="replace")]
+        images = [*images, *(image for text in built for image in _harbor_images.bases(text))]
+        return {_harbor_images.registry(image) for image in images}
+
+    async def _docker_login(self):
+        """Give the VM the logins in Docker's file on this computer, but only those that this task can use."""
+        path, hosts = _harbor_images.docker_file(), self._registries()
+        try:
+            found, elsewhere = _harbor_images.logins(hosts, path)
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"Docker's file {path} cannot be read ({type(error).__name__}).") from None
+        for name in elsewhere:
+            _once(("elsewhere", name), self.logger.warning,
+                  f"docker_login: Docker keeps the password for {name} in the keychain of this computer and not in {path}, so the "
+                  "VM cannot get it. Use registry_user and registry_password_env.")
+        if not found:
+            if not elsewhere:
+                _once(("no login", *sorted(hosts)), self.logger.warning, f"docker_login: {path} has no login for "
+                      f"{', '.join(sorted(hosts)) or 'the images of this task'}. The images are loaded without one.")
+            return
+        self._hidden += _harbor_images.secrets(found)
+        text = json.dumps({"auths": found}).encode()
+        result = await self._job({"kind": "run", "env": _SYSTEM, "data": base64.b64encode(text).decode(), "argv": [
+            "sh", "-c", f"umask 077; mkdir -p {_LOGIN} && cat >{_LOGIN}/config.json"]})
+        if result.return_code:
+            raise RuntimeError(self._explain("The login to the image registry", result))
+        _once(("login", *sorted(found)), self.logger.info,
+              f"docker_login: the VM has the login of this computer for {', '.join(sorted(map(_harbor_images.host, found)))} "
+              "until its images are there.")
 
     async def _login(self):
+        if self.options.docker_login:
+            await self._docker_login()
         password = self._password(self.options)
         if password is None:
             return
@@ -1766,7 +2290,15 @@ class Gaara(DockerEnvironment):
     # Start and stop
     def _needs(self):
         return {"cpus": self._effective_cpus, "memory": self._effective_memory_mb, "storage": self._effective_storage_mb,
-                "ignore_disk": self.options.ignore_disk}
+                "ignore_disk": self.options.ignore_disk, "beside": self._beside()}
+
+    def _beside(self):
+        """MB of memory for the task's other services."""
+        try:
+            return self._files.beside() if self._shared else 0
+        except Exception as error:  # A strange file. Its text could hold secret values, so only the kind of the error is shown.
+            self.logger.debug(f"The memory of the task's other services could not be added up ({type(error).__name__}).")
+            return 0
 
     async def start(self, force_build):
         if asyncio.current_task().cancelling():
@@ -1811,7 +2343,9 @@ class Gaara(DockerEnvironment):
             _AGENTS[str(self.trial_paths.trial_dir)] = self._machine
         self._machine.later = [(env._machine, env._needs(), env.options.size) for env in self._verifiers(task)]
         marks = [time.monotonic()]
-        await self._thread(self._machine.open, self._needs(), self.options.size, marks[0] + max(30, seconds - 30))
+        if self.options.cache and not self._machine.verifier:  # The image of a separate verifier has the task's tests in it.
+            self._machine.cache = await self._thread(self._cache, force_build)
+        await self._thread(self._machine.open, self._needs(), self.options.size, marks[0] + max(30, seconds - 30), pool=_STARTS)
         marks.append(time.monotonic())
         self._renewal = asyncio.ensure_future(self._renew())
         self._machine.saver = _Saver(self._machine, self._saved(task), self.trial_paths.trial_dir, self.logger)
@@ -1819,13 +2353,18 @@ class Gaara(DockerEnvironment):
         ready = await self._script(*self._setup())
         if ready.return_code:
             raise RuntimeError(self._explain("The setup of Docker", ready))
+        if self._machine.restored:
+            self._had = await self._layers()
         marks.append(time.monotonic())
         await self._thread(self._copy_folder, self.environment_dir, _TASK)
         await self._login()
         await super().start(force_build)
+        if self._shared:
+            await self._check_services()
         self._saving = asyncio.ensure_future(self._save())
         spent = [f"{after - before:.1f} s" for before, after in zip(marks, marks[1:] + [time.monotonic()])]
-        self.logger.debug(f"Gaara start: VM {spent[0]}, Docker {spent[1]}, image and container {spent[2]}")
+        self.logger.debug(f"Gaara start{' from a snapshot' * self._machine.restored}: VM {spent[0]}, Docker {spent[1]}, "
+                          f"image and container {spent[2]}")
 
     def _copy_folder(self, root, target):
         files = [(path, path.relative_to(root).as_posix()) for path in root.rglob("*")] if root.is_dir() else []
@@ -1890,14 +2429,20 @@ class Gaara(DockerEnvironment):
             machine.saver = None
         try:
             if machine.box is not None and (self._keep_containers or not delete):
-                if self.options.registry_user:
+                if self.options.registry_user or self.options.docker_login:
                     await self._script(f"rm -rf {_LOGIN}", timeout=20)
                 machine.closing.set()
-                machine.keep()
+                paused, left = await asyncio.shield(self._thread(machine.keep))
                 self.logger.warning(
-                    f"Kept the Gaara VM {machine.name} ({machine.box.id}). It costs money and ends by itself within "
-                    f"{machine.lifetime // 60} minutes. Its container belongs to the Compose project "
-                    f"{_sanitize_docker_compose_project_name(self.session_id)}.")
+                    f"Kept the Gaara VM {machine.name}. " + (
+                        "It is paused. Its memory and its disk still count for the limits of your "
+                        "account. When you open it, it costs money again until you pause or delete it. "
+                        if paused else "It could not be paused, so it costs money. Delete it when you do not need it. ") +
+                    machine.reach +
+                    f"It is deleted with its files on {_when(time.time() + left)}.\nOpen it with: gaara ssh {machine.name}\n"
+                    f"The container of the task: docker exec -it $(docker ps -q --filter "
+                    f"label=com.docker.compose.project={_sanitize_docker_compose_project_name(self.session_id)} "
+                    f"--filter label=com.docker.compose.service={MAIN_SERVICE_NAME}) bash")
             else:
                 # Ends the deletion even if this is cancelled: the thread does not stop with the trial.
                 await asyncio.shield(self._thread(machine.delete))
